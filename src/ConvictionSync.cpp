@@ -1,0 +1,1680 @@
+// Conviction.Sync - live mod settings, and co-op guests use the host's mod settings.
+//
+// Live settings: every loaded plugin that exports ConvictionReload has its INI watched; when the file
+// changes while the game runs (SCC Mod Menu saves it), the export is called on the game thread.
+// scripts\.sync\Status.txt tells the menu whether that works right now and what is locked (a
+// co-op match, or the host's values as a guest).
+//
+// Co-op is lockstep (Quazal SyncSim): both PCs run the whole simulation, so every mod that changes it
+// (the INIs flagged `;@mod ... server`) must have the same settings on both PCs. This plugin:
+//
+//   * Finds the other player: the game's own UDP traffic to port 9103 (sendto / WSASendTo in the exe's
+//     import table) gives the peer's address. Whether we are the host is the game's own flag
+//     (byte 0x142DB26, read by 0x7C0C25 = the menu's GetIsHost).
+//   * Talks to the peer's copy of this plugin over its own UDP port (default 9113). The host sends a
+//     list of its server mods (name, ASI hash) with every synced setting; the guest answers with the
+//     digest it has applied, so the host stops resending.
+//   * Applies the host's values on the guest without touching the guest's INI files: kernel32's
+//     GetPrivateProfile*A are hot-patched, and a mod's reads of its own INI are redirected to an overlay
+//     copy (scripts\.sync\<Mod>.ini) with the host's synced values. Local settings (`local`, key
+//     bindings) still come from the guest's own file. Each changed mod's exported ConvictionReload() is
+//     then called on the game thread, outside a match. Keys marked `restart` (or every key of a mod
+//     without the export) need a game restart; they are saved to scripts\.sync\HostSettings.txt and
+//     applied from the next start, until you host a session yourself.
+//   * Freezes the synced settings while a networked match runs (on host and guest), so editing an INI
+//     mid-match can't make the two PCs diverge. Edits take effect when the match ends.
+//
+// Mods whose ASI differs from the host's are never forced (code can't be synced); the log says so.
+// Everything from the other player is untrusted: packets only count from the address the game
+// itself talks to, a settings set is at most 256 KB, and a host value only lands if this PC's INI
+// has that key as a shared setting and the value fits its `;@` line (0/1, a listed choice, range).
+// This plugin's file name starts with "Conviction." so the ASI loader loads it before the other mods
+// and the saved restart-only values are in place before they read their INIs.
+
+#define NOMINMAX
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <bcrypt.h>
+#include <share.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+
+#include <algorithm>
+#include <map>
+#include <string>
+#include <vector>
+
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "bcrypt.lib")
+
+EXTERN_C IMAGE_DOS_HEADER __ImageBase;
+
+namespace {
+
+// ---------------------------------------------------------------------------------------------
+// Game addresses (Conviction_game.exe 1.04, base 0x400000)
+// ---------------------------------------------------------------------------------------------
+constexpr DWORD VA_IsHostFn = 0x007C0C25;       // movzx eax, byte [0x142DB26]; ret
+constexpr DWORD VA_IsHost = 0x0142DB26;         // 1 after creating a session, 0 after leaving it
+constexpr DWORD VA_SyncSimFn = 0x007C0B5F;      // IsSyncSimRunning
+constexpr DWORD VA_SyncSim = 0x0142DBA0;        // g_SyncSim; running = [+0x7C] == 3
+constexpr DWORD VA_NetCheck = 0x007975B5;       // cmp [0x142DFC4], 0
+constexpr DWORD VA_Networked = 0x0142DFC4;      // nonzero in a networked session
+constexpr DWORD VT_GameEngine = 0x010B7FEC;
+constexpr DWORD SLOT_Tick = 0x5C;               // void __thiscall(engine, float dt), ret 4
+constexpr DWORD FN_Tick = 0x0079F0D9;
+constexpr DWORD IAT_sendto = 0x00F29ADC;
+constexpr DWORD IAT_WSASendTo = 0x00F29AAC;
+
+struct Sig {
+    DWORD va;
+    const char* hex;
+    const char* what;
+};
+const Sig kSigs[] = {
+    {VA_IsHostFn, "0F B6 05 26 DB 42 01 C3", "IsHost"},
+    {VA_SyncSimFn, "A1 A0 DB 42 01 85 C0 74 0C 33 C9 83 78 7C 03", "IsSyncSimRunning"},
+    {VA_NetCheck, "83 3D C4 DF 42 01 00", "networked-session check"},
+    {FN_Tick, "55 8D 6C 24 8C 81 EC 0C", "UGameEngine::Tick"},
+};
+
+// ---------------------------------------------------------------------------------------------
+// Config and log
+// ---------------------------------------------------------------------------------------------
+struct Config {
+    bool enabled = true;
+    bool useHost = true;   // as a guest, use the host's settings
+    bool share = true;     // as host, send my settings to guests
+    bool freeze = true;    // lock synced settings during a networked match
+    bool keep = true;      // save restart-only host values for the next start
+    bool live = true;      // reload a mod when its INI changes while the game runs
+    int port = 9113;
+    std::vector<int> gamePorts{9103};
+    bool log = true;
+};
+Config g_cfg;
+
+char g_dir[MAX_PATH];      // scripts folder
+char g_syncDir[MAX_PATH];  // scripts\.sync
+FILE* g_log = nullptr;
+CRITICAL_SECTION g_logLock;
+
+void Log(const char* fmt, ...) {
+    if (!g_log) return;
+    EnterCriticalSection(&g_logLock);
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    fprintf(g_log, "[%02d:%02d:%02d.%03d] ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(g_log, fmt, ap);
+    va_end(ap);
+    fputc('\n', g_log);
+    fflush(g_log);
+    LeaveCriticalSection(&g_logLock);
+}
+
+// ---------------------------------------------------------------------------------------------
+// kernel32 GetPrivateProfile*A hot patch
+// ---------------------------------------------------------------------------------------------
+using StrFn = DWORD(WINAPI*)(LPCSTR, LPCSTR, LPCSTR, LPSTR, DWORD, LPCSTR);
+using IntFn = UINT(WINAPI*)(LPCSTR, LPCSTR, INT, LPCSTR);
+using SecFn = DWORD(WINAPI*)(LPCSTR, LPSTR, DWORD, LPCSTR);
+using NamesFn = DWORD(WINAPI*)(LPSTR, DWORD, LPCSTR);
+StrFn g_realStr = nullptr;
+IntFn g_realInt = nullptr;
+SecFn g_realSec = nullptr;
+NamesFn g_realNames = nullptr;
+
+void ReadConfig() {
+    char ini[MAX_PATH], buf[128];
+    snprintf(ini, sizeof(ini), "%s\\Conviction.Sync.ini", g_dir);
+    g_cfg.enabled = GetPrivateProfileIntA("Sync", "Enabled", 1, ini) != 0;
+    g_cfg.useHost = GetPrivateProfileIntA("Sync", "UseHostSettings", 1, ini) != 0;
+    g_cfg.share = GetPrivateProfileIntA("Sync", "ShareSettings", 1, ini) != 0;
+    g_cfg.freeze = GetPrivateProfileIntA("Sync", "FreezeDuringMatch", 1, ini) != 0;
+    g_cfg.keep = GetPrivateProfileIntA("Sync", "KeepForRestart", 1, ini) != 0;
+    g_cfg.port = (int)GetPrivateProfileIntA("Sync", "Port", 9113, ini);
+    if (g_cfg.port < 1024 || g_cfg.port > 65535) g_cfg.port = 9113;
+    GetPrivateProfileStringA("Sync", "GamePorts", "9103", buf, sizeof(buf), ini);
+    g_cfg.gamePorts.clear();
+    for (char* p = buf; *p;) {
+        long v = strtol(p, &p, 10);
+        if (v > 0 && v < 65536) g_cfg.gamePorts.push_back((int)v);
+        while (*p && !isdigit((unsigned char)*p)) ++p;
+    }
+    if (g_cfg.gamePorts.empty()) g_cfg.gamePorts.push_back(9103);
+    g_cfg.log = GetPrivateProfileIntA("Sync", "Log", 1, ini) != 0;
+    g_cfg.live = GetPrivateProfileIntA("Live", "Enabled", 1, ini) != 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------------------------
+std::string Lower(std::string s) {
+    for (char& c : s) c = (char)tolower((unsigned char)c);
+    return s;
+}
+
+std::string Trim(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t')) ++a;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t')) --b;
+    return s.substr(a, b - a);
+}
+
+bool ReadFile(const char* path, std::string& out) {
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER n;
+    bool ok = GetFileSizeEx(h, &n) && n.QuadPart < 64 * 1024 * 1024;
+    if (ok) {
+        out.resize((size_t)n.QuadPart);
+        DWORD got = 0;
+        ok = out.empty() || (::ReadFile(h, &out[0], (DWORD)out.size(), &got, nullptr) && got == out.size());
+    }
+    CloseHandle(h);
+    return ok;
+}
+
+bool WriteFileAtomic(const std::string& path, const std::string& data) {
+    std::string tmp = path + ".tmp";
+    HANDLE h = CreateFileA(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD put = 0;
+    bool ok = ::WriteFile(h, data.data(), (DWORD)data.size(), &put, nullptr) && put == data.size();
+    CloseHandle(h);
+    if (ok) ok = MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+    if (!ok) DeleteFileA(tmp.c_str());
+    return ok;
+}
+
+bool FileStamp(const char* path, ULONGLONG& stamp) {
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &a)) return false;
+    stamp = ((ULONGLONG)a.ftLastWriteTime.dwHighDateTime << 32 | a.ftLastWriteTime.dwLowDateTime) ^
+            ((ULONGLONG)a.nFileSizeLow << 1);
+    return true;
+}
+
+bool Sha256(const void* data, size_t n, BYTE out[32]) {
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) return false;
+    bool ok = BCryptHash(alg, nullptr, 0, (PUCHAR)data, (ULONG)n, out, 32) == 0;
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return ok;
+}
+
+std::string Hex(const BYTE* p, size_t n) {
+    static const char* d = "0123456789abcdef";
+    std::string s;
+    for (size_t i = 0; i < n; ++i) {
+        s += d[p[i] >> 4];
+        s += d[p[i] & 15];
+    }
+    return s;
+}
+
+using Digest = unsigned long long;  // first 8 bytes of SHA-256
+
+Digest DigestOf(const std::string& s) {
+    BYTE h[32] = {};
+    Sha256(s.data(), s.size(), h);
+    Digest d;
+    memcpy(&d, h, 8);
+    return d;
+}
+
+std::string FullLower(const char* path) {
+    char full[MAX_PATH * 2];
+    DWORD n = GetFullPathNameA(path, sizeof(full), full, nullptr);
+    if (!n || n >= sizeof(full)) return Lower(path);
+    for (char* c = full; *c; ++c)
+        if (*c == '/') *c = '\\';
+    return Lower(full);
+}
+
+// ---------------------------------------------------------------------------------------------
+// INI files: the same rules as the mod manager (ConvictionModManager src/ini.rs + schema.rs)
+// ---------------------------------------------------------------------------------------------
+// Is `word` a bare flag (not name=value) in annotation text?
+bool HasFlag(const std::string& text, const char* word) {
+    size_t i = 0, n = text.size();
+    while (i < n) {
+        while (i < n && isspace((unsigned char)text[i])) ++i;
+        size_t s = i;
+        while (i < n && (isalnum((unsigned char)text[i]) || text[i] == '-' || text[i] == '_')) ++i;
+        if (i == s) {  // stray character
+            ++i;
+            continue;
+        }
+        std::string name = text.substr(s, i - s);
+        if (i < n && text[i] == '=') {
+            ++i;
+            if (i < n && text[i] == '"') {
+                ++i;
+                while (i < n && text[i] != '"') i += (text[i] == '\\' && i + 1 < n) ? 2 : 1;
+                ++i;
+            } else {
+                while (i < n && !isspace((unsigned char)text[i])) ++i;
+            }
+            continue;
+        }
+        if (name == word) return true;
+    }
+    return false;
+}
+
+bool AnyFlag(const std::vector<std::string>& lines, const char* word) {
+    for (auto& l : lines)
+        if (HasFlag(l, word)) return true;
+    return false;
+}
+
+// The value of `name="..."` (or name=word) in annotation text; empty if absent.
+std::string Attr(const std::string& text, const char* name) {
+    size_t n = strlen(name);
+    for (size_t i = 0; (i = text.find(name, i)) != std::string::npos; i += n) {
+        if (i > 0 && !isspace((unsigned char)text[i - 1])) continue;
+        size_t v = i + n;
+        if (v >= text.size() || text[v] != '=') continue;
+        ++v;
+        std::string out;
+        if (v < text.size() && text[v] == '"') {
+            for (++v; v < text.size() && text[v] != '"'; ++v) {
+                if (text[v] == '\\' && v + 1 < text.size()) ++v;
+                out += text[v];
+            }
+        } else {
+            while (v < text.size() && !isspace((unsigned char)text[v])) out += text[v++];
+        }
+        return out;
+    }
+    return std::string();
+}
+
+struct Entry {
+    std::string sec, key, value;  // value as GetPrivateProfileString sees it (trimmed)
+    bool synced = true;
+    bool restart = false;
+    // What the `;@` line allows, used to check values from the other player.
+    char ctl = 0;                 // 's' switch, 'c' choice, 'f' field, 'k' key, 0 none
+    std::vector<std::string> choices;
+    bool ranged = false;
+    double lo = 0, hi = 0;
+};
+
+struct Ini {
+    bool server = false;
+    std::vector<std::string> lines;  // without line ends
+    bool crlf = true;
+    std::vector<Entry> entries;      // first occurrence of each section/key only
+    std::vector<int> entryLine;      // line index of each entry
+};
+
+std::string Id(const std::string& sec, const std::string& key) { return Lower(sec) + '\x01' + Lower(key); }
+
+bool IsComment(const std::string& t) { return t[0] == ';' || t[0] == '#' || (t.size() > 1 && t[0] == '/' && t[1] == '/'); }
+
+Ini ParseIni(const std::string& text) {
+    Ini ini;
+    ini.crlf = text.find("\r\n") != std::string::npos;
+    size_t p = 0;
+    while (p <= text.size()) {
+        size_t e = text.find('\n', p);
+        if (e == std::string::npos) e = text.size();
+        std::string l = text.substr(p, e - p);
+        if (!l.empty() && l.back() == '\r') l.pop_back();
+        ini.lines.push_back(l);
+        p = e + 1;
+        if (e == text.size()) break;
+    }
+    if (!ini.lines.empty() && ini.lines.back().empty() && !text.empty() && text.back() == '\n') ini.lines.pop_back();
+
+    std::string sec;
+    bool secLocal = false;
+    std::map<std::string, bool> seenSecLocal;
+    std::vector<std::string> keyMeta, secMeta;
+    std::map<std::string, bool> seen;
+    for (int i = 0; i < (int)ini.lines.size(); ++i) {
+        std::string t = Trim(ini.lines[i]);
+        if (t.empty()) {
+            keyMeta.clear();
+            secMeta.clear();
+            continue;
+        }
+        if (t.compare(0, 2, ";@") == 0) {
+            std::string a = t.substr(2);
+            if (a.compare(0, 3, "mod") == 0) {
+                if (HasFlag(a.substr(3), "server")) ini.server = true;
+            } else if (a.compare(0, 7, "section") == 0) {
+                secMeta.push_back(a.substr(7));
+            } else {
+                keyMeta.push_back(a);
+            }
+            continue;
+        }
+        if (IsComment(t)) continue;
+        if (t[0] == '[') {
+            size_t close = t.find(']');
+            if (close != std::string::npos) {
+                sec = Trim(t.substr(1, close - 1));
+                auto it = seenSecLocal.find(Lower(sec));
+                if (it == seenSecLocal.end()) it = seenSecLocal.emplace(Lower(sec), AnyFlag(secMeta, "local")).first;
+                secLocal = it->second;
+                keyMeta.clear();
+                secMeta.clear();
+                continue;
+            }
+        }
+        size_t eq = ini.lines[i].find('=');
+        if (eq != std::string::npos && eq > 0) {
+            std::string key = Trim(ini.lines[i].substr(0, eq));
+            if (!key.empty() && !seen[Id(sec, key)]) {
+                seen[Id(sec, key)] = true;
+                Entry en;
+                en.sec = sec;
+                en.key = key;
+                en.value = Trim(ini.lines[i].substr(eq + 1));
+                en.synced = !secLocal && !AnyFlag(keyMeta, "local") && !AnyFlag(keyMeta, "key");
+                en.restart = AnyFlag(keyMeta, "restart");
+                for (auto& a : keyMeta) {
+                    if (HasFlag(a, "switch")) en.ctl = 's';
+                    else if (HasFlag(a, "field")) en.ctl = 'f';
+                    else if (HasFlag(a, "key")) en.ctl = 'k';
+                    std::string c = Attr(a, "choice");
+                    if (!c.empty()) {
+                        en.ctl = 'c';
+                        for (size_t q = 0; q <= c.size();) {
+                            size_t bar = c.find('|', q);
+                            if (bar == std::string::npos) bar = c.size();
+                            std::string opt = c.substr(q, bar - q);
+                            en.choices.push_back(Trim(opt.substr(0, opt.find('='))));
+                            q = bar + 1;
+                        }
+                    }
+                    std::string r = Attr(a, "range");
+                    size_t dots = r.find("..");
+                    if (dots != std::string::npos) {
+                        en.lo = atof(r.substr(0, dots).c_str());
+                        en.hi = atof(r.substr(dots + 2).c_str());
+                        en.ranged = en.lo <= en.hi;
+                    }
+                }
+                ini.entries.push_back(en);
+                ini.entryLine.push_back(i);
+            }
+        }
+        keyMeta.clear();
+        secMeta.clear();
+    }
+    return ini;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mods
+// ---------------------------------------------------------------------------------------------
+struct Pin {
+    std::string sec, key, value;
+};
+
+struct Mod {
+    std::string stem;       // e.g. ConvictionWhistle
+    std::string asiName;    // ConvictionWhistle.asi
+    std::string iniPath;    // as found
+    std::string iniLower;   // full, lower case
+    std::string overlay;    // scripts\.sync\<stem>.ini
+    std::string asiHash;    // 16 hex digits
+    bool hasReload = false;
+    // Parsed real file (refreshed when it changes).
+    ULONGLONG stamp = 0;
+    Ini ini;
+    // Pins replace synced values. full = every synced key comes from pins (missing ones are removed,
+    // so the mod uses its default, as on the host); otherwise only the pinned keys change.
+    std::map<std::string, Pin> pins;
+    bool pinned = false;
+    bool full = false;
+    bool overlayActive = false;
+    ULONGLONG overlayStamp = 0;  // real file stamp the overlay was built from
+};
+
+std::vector<Mod> g_mods;
+SRWLOCK g_modLock = SRWLOCK_INIT;
+
+// Pins are layered: host values (guest), the restart-only values saved from the last host, and the
+// freeze snapshot taken at match start (which wins while the match runs).
+struct PinSet {
+    std::map<std::string, Pin> pins;
+    bool full = false;
+};
+std::map<std::string, PinSet> g_hostPins;     // by lower stem
+std::map<std::string, PinSet> g_savedPins;    // from HostSettings.txt
+std::map<std::string, PinSet> g_freezePins;
+bool g_frozen = false;
+
+Mod* FindMod(const std::string& stem) {
+    for (auto& m : g_mods)
+        if (_stricmp(m.stem.c_str(), stem.c_str()) == 0) return &m;
+    return nullptr;
+}
+
+void RefreshIni(Mod& m) {
+    ULONGLONG st = 0;
+    if (!FileStamp(m.iniPath.c_str(), st)) return;
+    if (st == m.stamp && !m.ini.lines.empty()) return;
+    std::string text;
+    if (!ReadFile(m.iniPath.c_str(), text)) return;
+    m.ini = ParseIni(text);
+    m.stamp = st;
+}
+
+// The value every synced key has for this mod right now (pins over the real file).
+std::map<std::string, Pin> Effective(Mod& m) {
+    std::map<std::string, Pin> out;
+    if (!(m.pinned && m.full)) {
+        for (auto& e : m.ini.entries)
+            if (e.synced) out[Id(e.sec, e.key)] = Pin{e.sec, e.key, e.value};
+    }
+    if (m.pinned)
+        for (auto& [id, p] : m.pins) out[id] = p;
+    return out;
+}
+
+const Entry* FindEntry(const Mod& m, const std::string& id) {
+    for (auto& e : m.ini.entries)
+        if (Id(e.sec, e.key) == id) return &e;
+    return nullptr;
+}
+
+// The other player's value for one of our keys, made safe. Only keys this PC's INI has and
+// shares count, as plain printable text, and only values the key's `;@` line allows (0/1 for a
+// switch, a listed value for a choice, inside range="lo..hi" for a number). Returns false (with
+// the reason) to keep our own value.
+bool SafeValue(const Mod& m, const Pin& in, Pin& out, const char*& why) {
+    const Entry* e = FindEntry(m, Id(in.sec, in.key));
+    if (!e) return why = "not in your INI", false;
+    if (!e->synced || e->ctl == 'k') return why = "a local setting", false;
+    const std::string& v = in.value;
+    if (v.size() > 4096) return why = "too long", false;
+    for (unsigned char ch : v)
+        if (ch < 0x20 || ch == 0x7F) return why = "control characters", false;
+    out = Pin{e->sec, e->key, v};  // our own spelling of section and key
+    if (e->ctl == 's' && v != "0" && v != "1") return why = "not 0 or 1", false;
+    if (e->ctl == 'c') {
+        bool ok = false;
+        for (auto& c : e->choices)
+            if (_stricmp(c.c_str(), v.c_str()) == 0) {
+                ok = true;
+                out.value = c;
+            }
+        if (!ok) return why = "not one of the choices", false;
+    }
+    if (e->ranged) {
+        char* end = nullptr;
+        double d = strtod(v.c_str(), &end);
+        if (v.empty() || end == v.c_str() || *end || d != d) return why = "not a number", false;
+        if (d < e->lo || d > e->hi) {
+            char b[32];
+            snprintf(b, sizeof(b), "%.6g", d < e->lo ? e->lo : e->hi);
+            out.value = b;
+        }
+    }
+    return true;
+}
+
+// Every host value made safe; a refused one keeps our own value.
+std::map<std::string, Pin> SafePins(const Mod& m, const std::map<std::string, Pin>& in, bool logRefused) {
+    std::map<std::string, Pin> out;
+    for (auto& [id, p] : in) {
+        Pin safe;
+        const char* why = "";
+        if (SafeValue(m, p, safe, why)) {
+            if (safe.value != p.value && logRefused)
+                Log("  %s [%s] %s: host value %s is out of range, using %s", m.stem.c_str(), safe.sec.c_str(),
+                    safe.key.c_str(), p.value.c_str(), safe.value.c_str());
+            out[id] = safe;
+            continue;
+        }
+        if (logRefused) Log("  %s [%.64s] %.64s: host value refused (%s)", m.stem.c_str(), p.sec.c_str(), p.key.c_str(), why);
+        const Entry* e = FindEntry(m, id);
+        if (e && e->synced) out[id] = Pin{e->sec, e->key, e->value};
+    }
+    return out;
+}
+
+bool RestartKey(Mod& m, const std::string& id) {
+    if (!m.hasReload) return true;
+    for (auto& e : m.ini.entries)
+        if (Id(e.sec, e.key) == id) return e.restart;
+    return false;
+}
+
+// Writes scripts\.sync\<Mod>.ini: the real file with the pinned synced values.
+bool BuildOverlay(Mod& m) {
+    if (!m.pinned) {
+        m.overlayActive = false;
+        return true;
+    }
+    const Ini& ini = m.ini;
+    std::map<std::string, bool> done;
+    std::vector<std::string> out;
+    std::map<std::string, int> entryAt;  // line index -> entry index
+    for (size_t k = 0; k < ini.entries.size(); ++k) entryAt[std::to_string(ini.entryLine[k])] = (int)k;
+    std::string sec;
+    auto flushMissing = [&](const std::string& s) {
+        // Pinned keys of this section that the file doesn't have.
+        for (auto& [id, p] : m.pins)
+            if (!done[id] && _stricmp(p.sec.c_str(), s.c_str()) == 0) {
+                out.push_back(p.key + "=" + p.value);
+                done[id] = true;
+            }
+    };
+    for (int i = 0; i < (int)ini.lines.size(); ++i) {
+        std::string t = Trim(ini.lines[i]);
+        if (!t.empty() && t[0] == '[' && t.find(']') != std::string::npos) {
+            // Insert missing keys before trailing blank lines of the previous section.
+            size_t blanks = 0;
+            while (blanks < out.size() && Trim(out[out.size() - 1 - blanks]).empty()) ++blanks;
+            std::vector<std::string> tail(out.end() - blanks, out.end());
+            out.resize(out.size() - blanks);
+            flushMissing(sec);
+            out.insert(out.end(), tail.begin(), tail.end());
+            sec = Trim(t.substr(1, t.find(']') - 1));
+            out.push_back(ini.lines[i]);
+            continue;
+        }
+        auto it = entryAt.find(std::to_string(i));
+        if (it != entryAt.end()) {
+            const Entry& e = ini.entries[it->second];
+            std::string id = Id(e.sec, e.key);
+            if (e.synced) {
+                auto p = m.pins.find(id);
+                if (p != m.pins.end()) {
+                    out.push_back(e.key + "=" + p->second.value);
+                    done[id] = true;
+                    continue;
+                }
+                if (m.full) {
+                    out.push_back("; [Conviction.Sync] not set on the host: " + ini.lines[i]);
+                    continue;
+                }
+            }
+        }
+        out.push_back(ini.lines[i]);
+    }
+    flushMissing(sec);
+    // Sections the file doesn't have at all.
+    for (auto& [id, p] : m.pins)
+        if (!done[id]) {
+            out.push_back("[" + p.sec + "]");
+            flushMissing(p.sec);
+        }
+    std::string text;
+    const char* eol = ini.crlf ? "\r\n" : "\n";
+    for (auto& l : out) text += l + eol;
+    if (!WriteFileAtomic(m.overlay, text)) {
+        Log("%s: could not write the overlay %s", m.stem.c_str(), m.overlay.c_str());
+        m.overlayActive = false;
+        return false;
+    }
+    m.overlayActive = true;
+    m.overlayStamp = m.stamp;
+    return true;
+}
+
+// Combines the pin layers into each mod's pins. Caller holds g_modLock exclusively.
+void ComposePins(Mod& m) {
+    std::string k = Lower(m.stem);
+    const std::map<std::string, PinSet>* layers[] = {&g_savedPins, &g_hostPins};
+    m.pins.clear();
+    m.pinned = false;
+    m.full = false;
+    if (g_frozen) {
+        auto f = g_freezePins.find(k);
+        if (f != g_freezePins.end()) {
+            m.pins = f->second.pins;
+            m.full = f->second.full;
+            m.pinned = true;
+        }
+        return;
+    }
+    for (auto* layer : layers) {
+        auto it = layer->find(k);
+        if (it == layer->end()) continue;
+        if (it->second.full) {
+            m.pins = it->second.pins;
+            m.full = true;
+        } else {
+            for (auto& [id, p] : it->second.pins) m.pins[id] = p;
+        }
+        m.pinned = true;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Profile API hooks: a server mod's INI path → its overlay while one is active
+// ---------------------------------------------------------------------------------------------
+thread_local bool t_inHook = false;
+
+// Returns the overlay path to read instead of `file`, or nullptr.
+const char* Redirect(LPCSTR file) {
+    if (!file || t_inHook || g_mods.empty()) return nullptr;
+    t_inHook = true;
+    std::string low = FullLower(file);
+    const char* result = nullptr;
+    Mod* hit = nullptr;
+    AcquireSRWLockShared(&g_modLock);
+    for (auto& m : g_mods)
+        if (m.overlayActive && m.iniLower == low) {
+            hit = &m;
+            break;
+        }
+    bool stale = false;
+    if (hit) {
+        ULONGLONG st = 0;
+        stale = FileStamp(hit->iniPath.c_str(), st) && st != hit->overlayStamp;
+        result = hit->overlay.c_str();
+    }
+    ReleaseSRWLockShared(&g_modLock);
+    if (hit && stale) {
+        // The player edited the real file (a local setting, or anything outside a pin): rebuild.
+        AcquireSRWLockExclusive(&g_modLock);
+        RefreshIni(*hit);
+        if (hit->overlayStamp != hit->stamp) BuildOverlay(*hit);
+        if (!hit->overlayActive) result = nullptr;
+        ReleaseSRWLockExclusive(&g_modLock);
+    }
+    t_inHook = false;
+    return result;
+}
+
+DWORD WINAPI Hook_Str(LPCSTR app, LPCSTR key, LPCSTR def, LPSTR out, DWORD n, LPCSTR file) {
+    const char* r = Redirect(file);
+    return g_realStr(app, key, def, out, n, r ? r : file);
+}
+UINT WINAPI Hook_Int(LPCSTR app, LPCSTR key, INT def, LPCSTR file) {
+    const char* r = Redirect(file);
+    return g_realInt(app, key, def, r ? r : file);
+}
+DWORD WINAPI Hook_Sec(LPCSTR app, LPSTR out, DWORD n, LPCSTR file) {
+    const char* r = Redirect(file);
+    return g_realSec(app, out, n, r ? r : file);
+}
+DWORD WINAPI Hook_Names(LPSTR out, DWORD n, LPCSTR file) {
+    const char* r = Redirect(file);
+    return g_realNames(out, n, r ? r : file);
+}
+
+// Classic hot patch: `mov edi, edi` → short jump back into the 5 padding bytes, which jump to the hook.
+// The original continues at fn + 2.
+bool HotPatch(const char* name, void* hook, void** real) {
+    BYTE* p = reinterpret_cast<BYTE*>(GetProcAddress(GetModuleHandleA("kernel32.dll"), name));
+    if (!p) return false;
+    bool pad = true;
+    for (int i = 1; i <= 5; ++i) pad &= p[-i] == 0xCC || p[-i] == 0x90;
+    if (p[0] != 0x8B || p[1] != 0xFF || !pad) {
+        Log("kernel32!%s can't be hot-patched (bytes %02X %02X, padding %s)", name, p[0], p[1], pad ? "ok" : "no");
+        return false;
+    }
+    DWORD old;
+    if (!VirtualProtect(p - 5, 7, PAGE_EXECUTE_READWRITE, &old)) return false;
+    *real = p + 2;
+    p[-5] = 0xE9;
+    *reinterpret_cast<DWORD*>(p - 4) = reinterpret_cast<DWORD>(hook) - reinterpret_cast<DWORD>(p);
+    *reinterpret_cast<volatile WORD*>(p) = 0xF9EB;  // jmp short -7
+    VirtualProtect(p - 5, 7, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p - 5, 7);
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Peers: the game's own unicast UDP traffic on its game ports
+// ---------------------------------------------------------------------------------------------
+struct Peer {
+    DWORD ip = 0;          // network order
+    DWORD lastGame = 0;    // GetTickCount of the last game packet to it
+    DWORD lastHello = 0;   // last HELLO from it
+    bool host = false;     // its last HELLO said it is the host
+    Digest ack = 0;        // digest it reported (guest: applied host digest)
+    DWORD lastData = 0;    // last time we sent it our settings
+    bool self = false;     // our own address (our HELLO came back)
+};
+std::vector<Peer> g_peers;
+SRWLOCK g_peerLock = SRWLOCK_INIT;
+constexpr DWORD PEER_TIMEOUT = 20000;
+
+using SendToFn = int(WSAAPI*)(SOCKET, const char*, int, int, const sockaddr*, int);
+using WSASendToFn = int(WSAAPI*)(SOCKET, LPWSABUF, DWORD, LPDWORD, DWORD, const sockaddr*, int, LPWSAOVERLAPPED,
+                                 LPWSAOVERLAPPED_COMPLETION_ROUTINE);
+SendToFn g_realSendTo = nullptr;
+WSASendToFn g_realWSASendTo = nullptr;
+
+void NotePeer(const sockaddr* to, int len) {
+    if (!to || len < (int)sizeof(sockaddr_in) || to->sa_family != AF_INET) return;
+    const sockaddr_in* a = reinterpret_cast<const sockaddr_in*>(to);
+    int port = ntohs(a->sin_port);
+    if (std::find(g_cfg.gamePorts.begin(), g_cfg.gamePorts.end(), port) == g_cfg.gamePorts.end()) return;
+    DWORD ip = a->sin_addr.s_addr;
+    BYTE b0 = (BYTE)(ip & 0xFF), b3 = (BYTE)(ip >> 24);
+    if (ip == 0 || ip == 0xFFFFFFFF || b3 == 255 || b0 == 127 || b0 >= 224) return;  // broadcast, loopback, multicast
+    DWORD now = GetTickCount();
+    AcquireSRWLockExclusive(&g_peerLock);
+    Peer* p = nullptr;
+    for (auto& q : g_peers)
+        if (q.ip == ip) p = &q;
+    if (!p && g_peers.size() < 16) {
+        g_peers.push_back(Peer{});
+        p = &g_peers.back();
+        p->ip = ip;
+        char s[32];
+        inet_ntop(AF_INET, &a->sin_addr, s, sizeof(s));
+        ReleaseSRWLockExclusive(&g_peerLock);
+        Log("Game traffic to %s:%d: co-op peer", s, port);
+        AcquireSRWLockExclusive(&g_peerLock);
+        for (auto& q : g_peers)
+            if (q.ip == ip) p = &q;
+    }
+    if (p) p->lastGame = now;
+    ReleaseSRWLockExclusive(&g_peerLock);
+}
+
+int WSAAPI Hook_sendto(SOCKET s, const char* buf, int len, int flags, const sockaddr* to, int tolen) {
+    NotePeer(to, tolen);
+    return g_realSendTo(s, buf, len, flags, to, tolen);
+}
+
+int WSAAPI Hook_WSASendTo(SOCKET s, LPWSABUF b, DWORD n, LPDWORD sent, DWORD flags, const sockaddr* to, int tolen,
+                          LPWSAOVERLAPPED ov, LPWSAOVERLAPPED_COMPLETION_ROUTINE cr) {
+    NotePeer(to, tolen);
+    return g_realWSASendTo(s, b, n, sent, flags, to, tolen, ov, cr);
+}
+
+bool PatchIat(DWORD slot, void* hook, void** real) {
+    auto p = reinterpret_cast<void**>(slot);
+    DWORD old;
+    if (!VirtualProtect(p, 4, PAGE_READWRITE, &old)) return false;
+    *real = *p;
+    *p = hook;
+    VirtualProtect(p, 4, old, &old);
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Game state
+// ---------------------------------------------------------------------------------------------
+bool IsHost() {
+    __try {
+        return *reinterpret_cast<volatile BYTE*>(VA_IsHost) != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+bool Networked() {
+    __try {
+        return *reinterpret_cast<volatile DWORD*>(VA_Networked) != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+bool SimRunning() {
+    __try {
+        DWORD s = *reinterpret_cast<volatile DWORD*>(VA_SyncSim);
+        return s && *reinterpret_cast<volatile DWORD*>(s + 0x7C) == 3;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+bool HavePeer() {
+    DWORD now = GetTickCount();
+    bool any = false;
+    AcquireSRWLockShared(&g_peerLock);
+    for (auto& p : g_peers) any |= !p.self && now - p.lastGame < PEER_TIMEOUT;
+    ReleaseSRWLockShared(&g_peerLock);
+    return any;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Settings blob: "M\t<stem>\t<asi hash>\n" then "K\t<section>\t<key>\t<value>\n" per synced key
+// ---------------------------------------------------------------------------------------------
+std::string BuildBlob() {
+    std::string blob;
+    AcquireSRWLockExclusive(&g_modLock);
+    std::vector<Mod*> order;
+    for (auto& m : g_mods) order.push_back(&m);
+    std::sort(order.begin(), order.end(), [](Mod* a, Mod* b) { return Lower(a->stem) < Lower(b->stem); });
+    for (Mod* m : order) {
+        RefreshIni(*m);
+        blob += "M\t" + m->stem + "\t" + m->asiHash + "\n";
+        for (auto& [id, p] : Effective(*m)) blob += "K\t" + p.sec + "\t" + p.key + "\t" + p.value + "\n";
+    }
+    ReleaseSRWLockExclusive(&g_modLock);
+    return blob;
+}
+
+struct HostMod {
+    std::string stem, hash;
+    std::map<std::string, Pin> keys;
+};
+
+std::vector<HostMod> ParseBlob(const std::string& blob) {
+    std::vector<HostMod> out;
+    size_t p = 0;
+    while (p < blob.size()) {
+        size_t e = blob.find('\n', p);
+        if (e == std::string::npos) e = blob.size();
+        std::string l = blob.substr(p, e - p);
+        p = e + 1;
+        std::vector<std::string> f;
+        size_t s = 0;
+        for (int i = 0; i < 3; ++i) {
+            size_t t = l.find('\t', s);
+            if (t == std::string::npos) break;
+            f.push_back(l.substr(s, t - s));
+            s = t + 1;
+        }
+        f.push_back(l.substr(s));
+        // The blob comes from the other player: keep it to sane sizes (no real set comes close).
+        if (f[0] == "M" && f.size() >= 3) {
+            if (out.size() >= 64 || f[1].size() > 64 || f[2].size() > 64) break;
+            out.push_back(HostMod{f[1], f[2], {}});
+        } else if (f[0] == "K" && f.size() == 4 && !out.empty()) {
+            if (out.back().keys.size() >= 512 || f[1].size() > 64 || f[2].size() > 64 || f[3].size() > 4096) continue;
+            out.back().keys[Id(f[1], f[2])] = Pin{f[1], f[2], f[3]};
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Applying (game thread)
+// ---------------------------------------------------------------------------------------------
+std::string g_staged;          // complete host blob waiting for the game thread
+DWORD g_stagedFrom = 0;
+Digest g_stagedDigest = 0;
+SRWLOCK g_stageLock = SRWLOCK_INIT;
+Digest g_appliedDigest = 0;    // host blob the guest has processed (reported back in HELLO)
+DWORD g_hostIp = 0;            // host whose values are applied
+volatile bool g_reportedHost = false;
+
+void CallReload(Mod& m) {
+    HMODULE h = GetModuleHandleA(m.asiName.c_str());
+    auto fn = h ? reinterpret_cast<int(__cdecl*)()>(GetProcAddress(h, "ConvictionReload")) : nullptr;
+    if (!fn) return;
+    __try {
+        fn();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("%s: ConvictionReload crashed (exception %08lX)", m.stem.c_str(), GetExceptionCode());
+    }
+}
+
+void SaveRestartPins(const std::map<std::string, PinSet>& saved) {
+    std::string path = std::string(g_syncDir) + "\\HostSettings.txt";
+    if (saved.empty()) {
+        if (DeleteFileA(path.c_str())) Log("Removed the saved host settings (HostSettings.txt)");
+        return;
+    }
+    std::string blob =
+        "# Conviction.Sync: restart-only settings from the last co-op host, used from game start until you\n"
+        "# host a session yourself. Delete this file to go back to your own settings.\n";
+    AcquireSRWLockShared(&g_modLock);
+    for (auto& [k, set] : saved) {
+        Mod* m = FindMod(k);
+        if (!m) continue;
+        blob += "M\t" + m->stem + "\t" + m->asiHash + "\n";
+        for (auto& [id, p] : set.pins) blob += "K\t" + p.sec + "\t" + p.key + "\t" + p.value + "\n";
+    }
+    ReleaseSRWLockShared(&g_modLock);
+    WriteFileAtomic(path, blob);
+}
+
+// Recomputes every mod's pins and overlay; reloads mods whose effective values changed.
+// `reason` goes to the log. Returns the mods that need a restart for some changed key.
+std::vector<std::string> Recompose(const char* reason) {
+    struct Change {
+        Mod* m;
+        std::vector<std::string> restartKeys;
+        int changed;
+    };
+    std::vector<Change> changes;
+    AcquireSRWLockExclusive(&g_modLock);
+    for (auto& m : g_mods) {
+        RefreshIni(m);
+        auto before = Effective(m);
+        ComposePins(m);
+        BuildOverlay(m);
+        auto after = Effective(m);
+        if (before.size() == after.size() &&
+            std::equal(before.begin(), before.end(), after.begin(), [](auto& a, auto& b) {
+                return a.first == b.first && a.second.value == b.second.value;
+            }))
+            continue;
+        Change c{&m, {}, 0};
+        std::map<std::string, bool> ids;
+        for (auto& [id, p] : before) ids[id] = true;
+        for (auto& [id, p] : after) ids[id] = true;
+        for (auto& [id, x] : ids) {
+            auto a = before.find(id), b = after.find(id);
+            std::string va = a == before.end() ? "(default)" : a->second.value;
+            std::string vb = b == after.end() ? "(default)" : b->second.value;
+            if (va == vb) continue;
+            ++c.changed;
+            const Pin& any = b != after.end() ? b->second : a->second;
+            Log("  %s [%s] %s: %s -> %s", m.stem.c_str(), any.sec.c_str(), any.key.c_str(), va.c_str(), vb.c_str());
+            if (RestartKey(m, id)) c.restartKeys.push_back("[" + any.sec + "] " + any.key);
+        }
+        changes.push_back(c);
+    }
+    ReleaseSRWLockExclusive(&g_modLock);
+
+    std::vector<std::string> restart;
+    for (auto& c : changes) {
+        Log("%s: %d setting(s) changed (%s)%s", c.m->stem.c_str(), c.changed, reason,
+            c.m->hasReload ? "; reloading" : "; this mod has no ConvictionReload");
+        if (c.m->hasReload) CallReload(*c.m);
+        if (!c.restartKeys.empty()) {
+            std::string list;
+            for (auto& k : c.restartKeys) list += (list.empty() ? "" : ", ") + k;
+            Log("%s: restart the game for: %s", c.m->stem.c_str(), list.c_str());
+            restart.push_back(c.m->stem);
+        }
+    }
+    return restart;
+}
+
+std::vector<std::string> g_restartNeeded;  // mods whose host values need a restart (game thread)
+
+void ApplyHostBlob(const std::string& blob, DWORD from) {
+    char ip[32];
+    in_addr a;
+    a.s_addr = from;
+    inet_ntop(AF_INET, &a, ip, sizeof(ip));
+    auto host = ParseBlob(blob);
+    Log("Host %s sent settings for %d server mod(s)", ip, (int)host.size());
+    std::map<std::string, PinSet> pins;
+    std::map<std::string, PinSet> restartOnly;
+    AcquireSRWLockShared(&g_modLock);
+    for (auto& h : host) {
+        Mod* m = FindMod(h.stem);
+        if (!m) {
+            Log("  Host runs %.64s; you don't (or it's switched off): co-op may go out of sync", h.stem.c_str());
+            continue;
+        }
+        if (_stricmp(m->asiHash.c_str(), h.hash.c_str()) != 0) {
+            Log("  %s: your version differs from the host's (ASI %s vs %.64s): not forced, co-op may go out of sync",
+                h.stem.c_str(), m->asiHash.c_str(), h.hash.c_str());
+            continue;
+        }
+        PinSet s{SafePins(*m, h.keys, true), true};
+        PinSet r;
+        for (auto& [id, p] : s.pins)
+            if (RestartKey(*m, id)) r.pins[id] = p;
+        pins[Lower(m->stem)] = s;
+        if (!r.pins.empty()) restartOnly[Lower(m->stem)] = r;
+    }
+    for (auto& m : g_mods) {
+        bool found = false;
+        for (auto& h : host) found |= _stricmp(h.stem.c_str(), m.stem.c_str()) == 0;
+        if (!found) Log("  You run %s; the host doesn't: co-op may go out of sync", m.stem.c_str());
+    }
+    ReleaseSRWLockShared(&g_modLock);
+
+    g_hostPins = pins;
+    g_hostIp = from;
+    auto restart = Recompose("host's settings");
+    g_restartNeeded = restart;
+    if (!restart.empty()) {
+        std::string list;
+        for (auto& r : restart) list += (list.empty() ? "" : ", ") + r;
+        Log("RESTART NEEDED: the host's settings for %s only take effect after a game restart. Until then "
+            "this co-op session can go out of sync.%s",
+            list.c_str(), g_cfg.keep ? " They are saved and used from the next start." : "");
+        MessageBeep(MB_ICONWARNING);
+    }
+    if (g_cfg.keep) {
+        // Restart-only values to use from the next start. Keys that are already in effect stay saved too.
+        g_savedPins = restartOnly;
+        SaveRestartPins(g_savedPins);
+    }
+    if (restart.empty()) Log("Using the host's settings");
+}
+
+void LoadSavedPins() {
+    std::string path = std::string(g_syncDir) + "\\HostSettings.txt", text;
+    if (!ReadFile(path.c_str(), text)) return;
+    int n = 0;
+    for (auto& h : ParseBlob(text)) {
+        Mod* m = FindMod(h.stem);
+        if (!m || _stricmp(m->asiHash.c_str(), h.hash.c_str()) != 0) {
+            Log("Saved host settings for %s don't match your copy of it: ignored", h.stem.c_str());
+            continue;
+        }
+        g_savedPins[Lower(m->stem)] = PinSet{SafePins(*m, h.keys, false), false};
+        n += (int)h.keys.size();
+    }
+    if (n) Log("Using %d restart-only setting(s) saved from the last co-op host (HostSettings.txt)", n);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Network thread
+// ---------------------------------------------------------------------------------------------
+#pragma pack(push, 1)
+struct Hdr {
+    char magic[4];  // "CSYN"
+    BYTE ver;       // 1
+    BYTE type;      // 1 HELLO, 2 DATA
+    BYTE host;      // sender is the host
+    BYTE pad;
+    DWORD nonce;    // per process, to recognise our own packets
+    Digest digest;  // HELLO: host = its settings digest, guest = digest it applied. DATA: blob digest.
+};
+struct DataHdr {
+    Hdr h;
+    WORD index, count;
+    DWORD total;
+};
+#pragma pack(pop)
+constexpr int CHUNK = 1024;
+DWORD g_nonce = 0;
+SOCKET g_sock = INVALID_SOCKET;
+
+struct Assembly {
+    Digest digest = 0;
+    DWORD from = 0;
+    DWORD total = 0;
+    std::vector<std::string> parts;
+    std::vector<bool> have;
+};
+Assembly g_asm;
+
+void SendTo(DWORD ip, const void* p, int n) {
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons((u_short)g_cfg.port);
+    a.sin_addr.s_addr = ip;
+    // Straight to ws2_32, not the exe's patched import (which only watches the game's traffic).
+    sendto(g_sock, reinterpret_cast<const char*>(p), n, 0, reinterpret_cast<sockaddr*>(&a), sizeof(a));
+}
+
+Hdr MakeHdr(BYTE type, bool host, Digest d) {
+    Hdr h{};
+    memcpy(h.magic, "CSYN", 4);
+    h.ver = 1;
+    h.type = type;
+    h.host = host ? 1 : 0;
+    h.nonce = g_nonce;
+    h.digest = d;
+    return h;
+}
+
+void SendBlob(DWORD ip, const std::string& blob, Digest d) {
+    int count = (int)((blob.size() + CHUNK - 1) / CHUNK);
+    if (count == 0) count = 1;
+    std::vector<char> pkt(sizeof(DataHdr) + CHUNK);
+    for (int i = 0; i < count; ++i) {
+        DataHdr dh{};
+        dh.h = MakeHdr(2, true, d);
+        dh.index = (WORD)i;
+        dh.count = (WORD)count;
+        dh.total = (DWORD)blob.size();
+        size_t off = (size_t)i * CHUNK, n = std::min<size_t>(CHUNK, blob.size() - std::min(blob.size(), off));
+        memcpy(pkt.data(), &dh, sizeof(dh));
+        if (n) memcpy(pkt.data() + sizeof(dh), blob.data() + off, n);
+        SendTo(ip, pkt.data(), (int)(sizeof(dh) + n));
+        if (i % 8 == 7) Sleep(2);  // don't burst the whole set into one socket buffer
+    }
+}
+
+void OnPacket(const char* buf, int n, DWORD from) {
+    if (n < (int)sizeof(Hdr)) return;
+    Hdr h;
+    memcpy(&h, buf, sizeof(h));
+    if (memcmp(h.magic, "CSYN", 4) != 0 || h.ver != 1) return;
+    AcquireSRWLockExclusive(&g_peerLock);
+    Peer* p = nullptr;
+    for (auto& q : g_peers)
+        if (q.ip == from) p = &q;
+    if (p && h.nonce == g_nonce) p->self = true;
+    bool known = p && !p->self;
+    if (known && h.type == 1) {
+        if (!p->lastHello || p->host != (h.host != 0)) {
+            char s[32];
+            in_addr a;
+            a.s_addr = from;
+            inet_ntop(AF_INET, &a, s, sizeof(s));
+            ReleaseSRWLockExclusive(&g_peerLock);
+            Log("Conviction.Sync answered from %s (%s)", s, h.host ? "host" : "guest");
+            AcquireSRWLockExclusive(&g_peerLock);
+            for (auto& q : g_peers)
+                if (q.ip == from) p = &q;
+        }
+        p->lastHello = GetTickCount();
+        p->host = h.host != 0;
+        p->ack = h.digest;
+    }
+    ReleaseSRWLockExclusive(&g_peerLock);
+    if (!known || h.type != 2 || !h.host || n < (int)sizeof(DataHdr)) return;
+    if (IsHost() || !g_cfg.useHost) return;
+
+    DataHdr dh;
+    memcpy(&dh, buf, sizeof(dh));
+    // Only a well-formed set: at most 256 KB, chunk count matching the size, every chunk but the
+    // last one full. Anything else from the other player is dropped before it costs memory.
+    DWORD wantCount = dh.total ? (dh.total + CHUNK - 1) / CHUNK : 1;
+    if (dh.total > 256 * 1024 || dh.count != wantCount || dh.index >= dh.count) return;
+    size_t body = (size_t)n - sizeof(dh);
+    size_t wantBody = dh.index + 1 < dh.count ? CHUNK : dh.total - (size_t)dh.index * CHUNK;
+    if (body != wantBody) return;
+    if (g_asm.digest != h.digest || g_asm.from != from || g_asm.parts.size() != dh.count || g_asm.total != dh.total) {
+        g_asm = Assembly{};
+        g_asm.digest = h.digest;
+        g_asm.from = from;
+        g_asm.total = dh.total;
+        g_asm.parts.assign(dh.count, std::string());
+        g_asm.have.assign(dh.count, false);
+    }
+    g_asm.parts[dh.index].assign(buf + sizeof(dh), n - sizeof(dh));
+    g_asm.have[dh.index] = true;
+    if (std::find(g_asm.have.begin(), g_asm.have.end(), false) != g_asm.have.end()) return;
+    std::string blob;
+    for (auto& s : g_asm.parts) blob += s;
+    Digest d = g_asm.digest;
+    g_asm = Assembly{};
+    if (blob.size() != dh.total || DigestOf(blob) != d) {
+        static DWORD lastWarn = 0;
+        if (GetTickCount() - lastWarn > 10000) {
+            lastWarn = GetTickCount();
+            Log("Host settings arrived damaged; waiting for the next copy");
+        }
+        return;
+    }
+    if (d == g_appliedDigest) return;
+    AcquireSRWLockExclusive(&g_stageLock);
+    if (g_stagedDigest != d) {
+        g_staged = blob;
+        g_stagedFrom = from;
+        g_stagedDigest = d;
+    }
+    ReleaseSRWLockExclusive(&g_stageLock);
+}
+
+DWORD WINAPI NetThread(LPVOID) {
+    WSADATA wd;
+    if (WSAStartup(MAKEWORD(2, 2), &wd) != 0) {
+        Log("WSAStartup failed: no settings sync");
+        return 0;
+    }
+    g_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons((u_short)g_cfg.port);
+    a.sin_addr.s_addr = INADDR_ANY;
+    if (g_sock == INVALID_SOCKET || bind(g_sock, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
+        Log("Can't open UDP port %d (error %d): no settings sync. Another program may use it; change Port "
+            "(both players must use the same).",
+            g_cfg.port, WSAGetLastError());
+        return 0;
+    }
+    DWORD rcvTimeout = 200;
+    setsockopt(g_sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcvTimeout), sizeof(rcvTimeout));
+    Log("Listening on UDP port %d", g_cfg.port);
+
+    std::string blob;
+    Digest blobDigest = 0;
+    DWORD lastBuild = 0, lastHello = 0;
+    std::vector<char> buf(sizeof(DataHdr) + CHUNK + 64);
+    for (;;) {
+        sockaddr_in from{};
+        int fl = sizeof(from);
+        int n = recvfrom(g_sock, buf.data(), (int)buf.size(), 0, reinterpret_cast<sockaddr*>(&from), &fl);
+        if (n > 0 && from.sin_family == AF_INET) OnPacket(buf.data(), n, from.sin_addr.s_addr);
+
+        DWORD now = GetTickCount();
+        if (now - lastHello < 1000) continue;
+        lastHello = now;
+        bool host = IsHost();
+        if (host != g_reportedHost) {
+            g_reportedHost = host;
+            Log(host ? "You are the session host" : "You are no longer the session host");
+        }
+        std::vector<Peer> peers;
+        AcquireSRWLockShared(&g_peerLock);
+        for (auto& p : g_peers)
+            if (!p.self && now - p.lastGame < PEER_TIMEOUT) peers.push_back(p);
+        ReleaseSRWLockShared(&g_peerLock);
+        if (peers.empty()) continue;
+
+        if (host && g_cfg.share && now - lastBuild >= 1000) {
+            lastBuild = now;
+            std::string b = BuildBlob();
+            Digest d = DigestOf(b);
+            if (d != blobDigest) {
+                blob = b;
+                blobDigest = d;
+                Log("Settings to share: %d bytes, digest %016llx", (int)blob.size(), blobDigest);
+            }
+        }
+        Hdr hello = MakeHdr(1, host, host ? (g_cfg.share ? blobDigest : 0) : g_appliedDigest);
+        for (auto& p : peers) {
+            SendTo(p.ip, &hello, sizeof(hello));
+            // Host: resend the settings to a guest that answered but hasn't got this digest yet.
+            if (host && g_cfg.share && !p.host && p.lastHello && now - p.lastHello < 5000 && p.ack != blobDigest &&
+                now - p.lastData >= 2000) {
+                SendBlob(p.ip, blob, blobDigest);
+                AcquireSRWLockExclusive(&g_peerLock);
+                for (auto& q : g_peers)
+                    if (q.ip == p.ip) q.lastData = now;
+                ReleaseSRWLockExclusive(&g_peerLock);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Live settings: a mod's INI changed while the game runs -> its ConvictionReload, on the game
+// thread. Server mods still read through the overlay, so during a match (or as a guest) only
+// their local settings change; the shared ones stay as the match / the host has them.
+// ---------------------------------------------------------------------------------------------
+using ReloadFn = int(__cdecl*)();
+struct LiveMod {
+    std::string stem, ini;
+    ReloadFn reload = nullptr;
+    ULONGLONG stamp = 0;    // file stamp last applied
+    ULONGLONG pending = 0;  // a newer stamp waiting for the writes to settle
+    DWORD pendingAt = 0;
+};
+std::vector<LiveMod> g_live;
+volatile LONG g_liveReady = 0;  // g_live is filled (by LateInit)
+HANDLE g_liveWatch = INVALID_HANDLE_VALUE;
+DWORD g_liveScanUntil = 0;
+
+// Every loaded plugin in scripts\ that exports ConvictionReload. Runs once, before g_liveReady.
+void ScanLive() {
+    char pat[MAX_PATH];
+    snprintf(pat, sizeof(pat), "%s\\*.asi", g_dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE f = FindFirstFileA(pat, &fd);
+    if (f != INVALID_HANDLE_VALUE) {
+        do {
+            std::string name = fd.cFileName;
+            if (name.size() < 5 || _stricmp(name.c_str() + name.size() - 4, ".asi") != 0) continue;
+            HMODULE h = GetModuleHandleA(name.c_str());
+            auto fn = h ? reinterpret_cast<ReloadFn>(GetProcAddress(h, "ConvictionReload")) : nullptr;
+            if (!fn || h == reinterpret_cast<HMODULE>(&__ImageBase)) continue;
+            LiveMod m;
+            m.stem = name.substr(0, name.size() - 4);
+            m.ini = std::string(g_dir) + "\\" + m.stem + ".ini";
+            m.reload = fn;
+            FileStamp(m.ini.c_str(), m.stamp);
+            g_live.push_back(m);
+        } while (FindNextFileA(f, &fd));
+        FindClose(f);
+    }
+    g_liveWatch = FindFirstChangeNotificationA(
+        g_dir, FALSE, FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE);
+    std::string list;
+    for (auto& m : g_live) list += (list.empty() ? "" : ", ") + m.stem;
+    Log("Live settings: %s", list.empty() ? "(no mod can reload)" : list.c_str());
+    InterlockedExchange(&g_liveReady, 1);
+}
+
+bool SafeReload(ReloadFn fn, DWORD* code) {
+    __try {
+        fn();
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *code = GetExceptionCode();
+        return false;
+    }
+}
+
+void LiveUpdate(DWORD now) {
+    if (!g_cfg.live || !g_liveReady) return;
+    if (g_liveWatch != INVALID_HANDLE_VALUE) {
+        // Only look at the files for a few seconds after something in scripts\ changed.
+        if (WaitForSingleObject(g_liveWatch, 0) == WAIT_OBJECT_0) {
+            FindNextChangeNotification(g_liveWatch);
+            g_liveScanUntil = now + 3000;
+        }
+        if ((LONG)(g_liveScanUntil - now) < 0) return;
+    }
+    for (auto& m : g_live) {
+        ULONGLONG st = 0;
+        if (!FileStamp(m.ini.c_str(), st) || st == m.stamp) {
+            m.pending = 0;
+            continue;
+        }
+        if (st != m.pending) {  // still being written: wait until it stops changing
+            m.pending = st;
+            m.pendingAt = now;
+            continue;
+        }
+        if (now - m.pendingAt < 300) continue;
+        m.stamp = st;
+        m.pending = 0;
+        DWORD code = 0;
+        if (SafeReload(m.reload, &code)) Log("%s: settings changed, reloaded", m.stem.c_str());
+        else Log("%s: ConvictionReload crashed (exception %08lX)", m.stem.c_str(), code);
+    }
+}
+
+// scripts\.sync\Status.txt for SCC Mod Menu: whether settings apply live and which are locked.
+std::string g_lastStatus;
+
+void WriteStatus(bool host, bool match, bool session) {
+    char b[256];
+    snprintf(b, sizeof(b),
+             "; Conviction.Sync status for SCC Mod Menu (rewritten while the game runs)\r\n"
+             "Pid=%lu\r\nLive=%d\r\nSync=%d\r\nRole=%s\r\nMatch=%d\r\nLocked=%d\r\n",
+             GetCurrentProcessId(), g_cfg.live && g_liveReady ? 1 : 0, g_cfg.enabled ? 1 : 0,
+             !session ? "solo" : host ? "host" : "guest", match ? 1 : 0, g_frozen ? 1 : 0);
+    std::string text = b, pinned;
+    AcquireSRWLockShared(&g_modLock);
+    for (auto& m : g_mods)
+        if (m.overlayActive && g_hostPins.count(Lower(m.stem))) pinned += (pinned.empty() ? "" : ",") + m.stem;
+    ReleaseSRWLockShared(&g_modLock);
+    std::string restart;
+    for (auto& r : g_restartNeeded) restart += (restart.empty() ? "" : ",") + r;
+    text += "HostSettings=" + pinned + "\r\nRestart=" + restart + "\r\n";
+    if (text == g_lastStatus) return;
+    if (WriteFileAtomic(std::string(g_syncDir) + "\\Status.txt", text)) g_lastStatus = text;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Engine tick (game thread)
+// ---------------------------------------------------------------------------------------------
+using TickFn = void(__fastcall*)(BYTE* eng, void*, float dt);
+TickFn g_origTick = reinterpret_cast<TickFn>(FN_Tick);
+bool g_wasHost = false;
+bool g_tickSeen = false;
+DWORD g_lastCheck = 0;
+bool g_lateWarned = false;
+
+void GameThreadUpdate() {
+    DWORD now = GetTickCount();
+    if (now - g_lastCheck < 250) return;
+    g_lastCheck = now;
+
+    bool host = IsHost();
+    bool session = Networked() || HavePeer();
+    bool match = SimRunning() && session;
+    LiveUpdate(now);
+    WriteStatus(host, match, session);
+    if (!g_cfg.enabled) return;
+
+    // Freeze / unfreeze the synced settings around a networked match.
+    if (g_cfg.freeze && match && !g_frozen) {
+        AcquireSRWLockExclusive(&g_modLock);
+        g_freezePins.clear();
+        for (auto& m : g_mods) {
+            RefreshIni(m);
+            g_freezePins[Lower(m.stem)] = PinSet{Effective(m), true};
+        }
+        g_frozen = true;
+        for (auto& m : g_mods) {
+            ComposePins(m);
+            BuildOverlay(m);
+        }
+        ReleaseSRWLockExclusive(&g_modLock);
+        Log("Match started: synced settings locked until it ends");
+    } else if (g_frozen && !match) {
+        g_frozen = false;
+        g_freezePins.clear();
+        Log("Match ended: synced settings unlocked");
+        Recompose("match ended");
+    }
+
+    // You host a session: your own settings apply; saved host settings are dropped from the next start.
+    if (host && !g_wasHost) {
+        if (!g_hostPins.empty() && !match) {
+            g_hostPins.clear();
+            g_appliedDigest = 0;
+            Recompose("you are hosting");
+        }
+        if (!g_savedPins.empty()) {
+            Log("You are hosting: the saved settings of your last host are dropped (your own from the next "
+                "start; restart-only ones may still be the old host's until then)");
+            g_savedPins.clear();
+            SaveRestartPins(g_savedPins);
+        }
+    }
+    g_wasHost = host;
+
+    // Guest: apply the host's settings outside a match.
+    std::string blob;
+    DWORD from = 0;
+    Digest d = 0;
+    AcquireSRWLockExclusive(&g_stageLock);
+    if (g_stagedDigest && g_stagedDigest != g_appliedDigest) {
+        if (match) {
+            if (!g_lateWarned) {
+                Log("The host's settings arrived after the match started: they apply when it ends. Until then "
+                    "co-op may go out of sync");
+                g_lateWarned = true;
+            }
+        } else {
+            blob.swap(g_staged);
+            from = g_stagedFrom;
+            d = g_stagedDigest;
+            g_stagedDigest = 0;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_stageLock);
+    if (!blob.empty() && !host) {
+        g_lateWarned = false;
+        ApplyHostBlob(blob, from);
+        g_appliedDigest = d;
+    }
+
+    // Session over (no traffic with the host for a while, outside a match): back to your own settings.
+    if (g_hostIp && !match) {
+        bool alive = false;
+        AcquireSRWLockShared(&g_peerLock);
+        for (auto& p : g_peers) alive |= p.ip == g_hostIp && now - p.lastGame < PEER_TIMEOUT;
+        ReleaseSRWLockShared(&g_peerLock);
+        if (!alive) {
+            Log("Lost the host: back to your own settings");
+            g_hostIp = 0;
+            g_appliedDigest = 0;
+            g_hostPins.clear();
+            g_restartNeeded.clear();
+            Recompose("left the host's session");
+        }
+    }
+}
+
+void __fastcall Hook_Tick(BYTE* eng, void* edx, float dt) {
+    if (!g_tickSeen) {
+        g_tickSeen = true;
+        Log("Engine tick running");
+    }
+    __try {
+        GameThreadUpdate();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        static bool once = false;
+        if (!once) Log("Exception %08lX in the tick update", GetExceptionCode());
+        once = true;
+    }
+    g_origTick(eng, edx, dt);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Install
+// ---------------------------------------------------------------------------------------------
+bool CheckBytes(DWORD va, const char* hex) {
+    auto p = reinterpret_cast<const BYTE*>(va);
+    __try {
+        for (const char* h = hex; *h;) {
+            while (*h == ' ') ++h;
+            if (!*h) break;
+            char b[3] = {h[0], h[1], 0};
+            if (*p++ != (BYTE)strtoul(b, nullptr, 16)) return false;
+            h += 2;
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void ScanMods() {
+    char pat[MAX_PATH];
+    snprintf(pat, sizeof(pat), "%s\\*.asi", g_dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE f = FindFirstFileA(pat, &fd);
+    if (f == INVALID_HANDLE_VALUE) return;
+    do {
+        std::string name = fd.cFileName;
+        if (name.size() < 5 || _stricmp(name.c_str() + name.size() - 4, ".asi") != 0) continue;
+        std::string stem = name.substr(0, name.size() - 4);
+        if (_stricmp(stem.c_str(), "Conviction.Sync") == 0) continue;
+        Mod m;
+        m.stem = stem;
+        m.asiName = name;
+        m.iniPath = std::string(g_dir) + "\\" + stem + ".ini";
+        RefreshIni(m);
+        if (!m.ini.server) continue;
+        m.iniLower = FullLower(m.iniPath.c_str());
+        m.overlay = std::string(g_syncDir) + "\\" + stem + ".ini";
+        std::string bytes;
+        BYTE h[32] = {};
+        if (ReadFile((std::string(g_dir) + "\\" + name).c_str(), bytes)) Sha256(bytes.data(), bytes.size(), h);
+        m.asiHash = Hex(h, 8);
+        g_mods.push_back(m);
+    } while (FindNextFileA(f, &fd));
+    FindClose(f);
+}
+
+// After all plugins have loaded: which mods can reload, and which were loaded before us.
+DWORD WINAPI LateInit(LPVOID) {
+    Sleep(3000);
+    std::string reload, restart;
+    AcquireSRWLockExclusive(&g_modLock);
+    for (auto& m : g_mods) {
+        HMODULE h = GetModuleHandleA(m.asiName.c_str());
+        m.hasReload = h && GetProcAddress(h, "ConvictionReload");
+        (m.hasReload ? reload : restart) += (m.hasReload ? (reload.empty() ? "" : ", ") : (restart.empty() ? "" : ", ")) + m.stem;
+    }
+    ReleaseSRWLockExclusive(&g_modLock);
+    Log("Mods that reload live: %s", reload.empty() ? "(none)" : reload.c_str());
+    Log("Mods that need a restart for any change: %s", restart.empty() ? "(none)" : restart.c_str());
+    ScanLive();
+    return 0;
+}
+
+bool Install() {
+    if (GetModuleHandleA(nullptr) != reinterpret_cast<HMODULE>(0x400000)) {
+        Log("Unexpected image base; disabled");
+        return false;
+    }
+    for (const Sig& s : kSigs)
+        if (!CheckBytes(s.va, s.hex)) {
+            Log("Signature mismatch at %08lX (%s)", s.va, s.what);
+            return false;
+        }
+    const DWORD* vt = reinterpret_cast<const DWORD*>(VT_GameEngine);
+    DWORD tick = vt[SLOT_Tick / 4];
+    if (tick != FN_Tick) {
+        if (tick >= 0x400000 && tick < 0x1600000) {
+            Log("UGameEngine::Tick slot holds %08lX, expected %08lX", tick, FN_Tick);
+            return false;
+        }
+        Log("UGameEngine::Tick already wrapped by another plugin (%08lX): chaining", tick);
+    }
+    g_origTick = reinterpret_cast<TickFn>(tick);
+
+    bool ok = HotPatch("GetPrivateProfileStringA", reinterpret_cast<void*>(&Hook_Str), reinterpret_cast<void**>(&g_realStr));
+    ok = ok && HotPatch("GetPrivateProfileIntA", reinterpret_cast<void*>(&Hook_Int), reinterpret_cast<void**>(&g_realInt));
+    ok = ok && HotPatch("GetPrivateProfileSectionA", reinterpret_cast<void*>(&Hook_Sec), reinterpret_cast<void**>(&g_realSec));
+    ok = ok && HotPatch("GetPrivateProfileSectionNamesA", reinterpret_cast<void*>(&Hook_Names),
+                        reinterpret_cast<void**>(&g_realNames));
+    if (!ok) {
+        Log("Can't redirect the mods' INI reads: no settings sync");
+        return false;
+    }
+    void* real = nullptr;
+    ok = PatchIat(IAT_sendto, reinterpret_cast<void*>(&Hook_sendto), &real);
+    g_realSendTo = reinterpret_cast<SendToFn>(real);
+    ok = ok && PatchIat(IAT_WSASendTo, reinterpret_cast<void*>(&Hook_WSASendTo), &real);
+    g_realWSASendTo = reinterpret_cast<WSASendToFn>(real);
+    if (!ok || !g_realSendTo || !g_realWSASendTo) {
+        Log("Can't watch the game's network traffic: no settings sync");
+        return false;
+    }
+    auto p = reinterpret_cast<DWORD*>(VT_GameEngine + SLOT_Tick);
+    DWORD old;
+    if (!VirtualProtect(p, 4, PAGE_READWRITE, &old)) return false;
+    *p = reinterpret_cast<DWORD>(&Hook_Tick);
+    VirtualProtect(p, 4, old, &old);
+    return true;
+}
+
+}  // namespace
+
+#ifndef SYNC_TEST
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
+    if (reason != DLL_PROCESS_ATTACH) return TRUE;
+    DisableThreadLibraryCalls(module);
+
+    char exe[MAX_PATH];
+    GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    const char* name = strrchr(exe, '\\');
+    name = name ? name + 1 : exe;
+    if (_stricmp(name, "Conviction_game.exe") != 0) return TRUE;
+
+    InitializeCriticalSection(&g_logLock);
+    GetModuleFileNameA(module, g_dir, MAX_PATH);
+    if (char* slash = strrchr(g_dir, '\\')) *slash = '\0';
+    ReadConfig();
+    if (g_cfg.log) {
+        char path[MAX_PATH];
+        snprintf(path, sizeof(path), "%s\\.log", g_dir);
+        CreateDirectoryA(path, nullptr);
+        snprintf(path, sizeof(path), "%s\\.log\\Conviction.Sync.log", g_dir);
+        g_log = _fsopen(path, "w", _SH_DENYWR);
+    }
+    Log("Conviction.Sync 2 loaded: Enabled=%d UseHostSettings=%d ShareSettings=%d FreezeDuringMatch=%d "
+        "KeepForRestart=%d Port=%d Live=%d",
+        g_cfg.enabled, g_cfg.useHost, g_cfg.share, g_cfg.freeze, g_cfg.keep, g_cfg.port, g_cfg.live);
+    if (!g_cfg.enabled && !g_cfg.live) return TRUE;
+
+    snprintf(g_syncDir, sizeof(g_syncDir), "%s\\.sync", g_dir);
+    CreateDirectoryA(g_syncDir, nullptr);
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    g_nonce = c.LowPart ^ GetCurrentProcessId() ^ GetTickCount();
+
+    if (g_cfg.enabled) ScanMods();
+    std::string list;
+    for (auto& m : g_mods) {
+        list += (list.empty() ? "" : ", ") + m.stem;
+        if (GetModuleHandleA(m.asiName.c_str()))
+            Log("%s was loaded before Conviction.Sync: saved host values can't reach it until a restart",
+                m.stem.c_str());
+    }
+    if (g_cfg.enabled) Log("Server mods: %s", list.empty() ? "(none)" : list.c_str());
+
+    if (!Install()) {
+        Log("Unsupported setup; nothing was changed");
+        return TRUE;
+    }
+    if (g_cfg.enabled && g_cfg.useHost) {
+        LoadSavedPins();
+        AcquireSRWLockExclusive(&g_modLock);
+        for (auto& m : g_mods) {
+            ComposePins(m);
+            BuildOverlay(m);
+        }
+        ReleaseSRWLockExclusive(&g_modLock);
+    } else if (g_cfg.enabled) {
+        DeleteFileA((std::string(g_syncDir) + "\\HostSettings.txt").c_str());
+    }
+    Log("Hooks installed");
+    if (g_cfg.enabled) CloseHandle(CreateThread(nullptr, 0, NetThread, nullptr, 0, nullptr));
+    CloseHandle(CreateThread(nullptr, 0, LateInit, nullptr, 0, nullptr));
+    return TRUE;
+}
+#endif  // SYNC_TEST

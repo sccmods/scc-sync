@@ -1,7 +1,7 @@
 // Conviction.Sync - live mod settings, and co-op guests use the host's mod settings.
 //
 // Live settings: every loaded plugin that exports ConvictionReload has its INI watched; when the file
-// changes while the game runs (SCC Mod Menu saves it), the export is called on the game thread.
+// changes while the game runs (SCC Mod Manager saves it), the export is called on the game thread.
 // scripts\.sync\Status.txt tells the menu whether that works right now and what is locked (a
 // co-op match, or the host's values as a guest).
 //
@@ -1361,13 +1361,13 @@ void LiveUpdate(DWORD now) {
     }
 }
 
-// scripts\.sync\Status.txt for SCC Mod Menu: whether settings apply live and which are locked.
+// scripts\.sync\Status.txt for SCC Mod Manager: whether settings apply live and which are locked.
 std::string g_lastStatus;
 
 void WriteStatus(bool host, bool match, bool session) {
     char b[256];
     snprintf(b, sizeof(b),
-             "; Conviction.Sync status for SCC Mod Menu (rewritten while the game runs)\r\n"
+             "; Conviction.Sync status for SCC Mod Manager (rewritten while the game runs)\r\n"
              "Pid=%lu\r\nLive=%d\r\nSync=%d\r\nRole=%s\r\nMatch=%d\r\nLocked=%d\r\n",
              GetCurrentProcessId(), g_cfg.live && g_liveReady ? 1 : 0, g_cfg.enabled ? 1 : 0,
              !session ? "solo" : host ? "host" : "guest", match ? 1 : 0, g_frozen ? 1 : 0);

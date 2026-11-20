@@ -2,16 +2,16 @@
 # One group per English text (en=...), then each language. check-ini lists what is missing.
 
 en=LIVE SETTINGS & CO-OP SYNC
-fr=RÉGLAGES EN DIRECT & SYNCHRO COOP
-it=IMPOSTAZIONI IMMEDIATE E SINCRONIA CO-OP
-de=LIVE-EINSTELLUNGEN & KOOP-SYNC
-es=AJUSTES EN VIVO Y SINCRONÍA COOP.
-nb=LIVEINNSTILLINGER OG CO-OP-SYNK
-nl=LIVE-INSTELLINGEN & COÖP-SYNC
-sv=LIVEINSTÄLLNINGAR & CO-OP-SYNK
-da=LIVEINDSTILLINGER & CO-OP-SYNK
-ru=НАСТРОЙКИ НА ЛЕТУ И КООП-СИНХРОНИЗАЦИЯ
-uk=НАЛАШТУВАННЯ НАЖИВО Й КООП-СИНХРОНІЗАЦІЯ
+fr=EN DIRECT & SYNCHRO COOP
+it=AL VOLO E SINCRONIA CO-OP
+de=LIVE-WERTE & KOOP-SYNC
+es=EN VIVO Y SINCRONÍA COOP.
+nb=LIVEVERDIER & CO-OP-SYNK
+nl=LIVE-WAARDEN & COÖP-SYNC
+sv=LIVEVÄRDEN & CO-OP-SYNK
+da=LIVEVÆRDIER & CO-OP-SYNK
+ru=НАСТР. НА ЛЕТУ И СИНХРО
+uk=НАЛАШТ. НАЖИВО, СИНХРО
 zh=实时设置与合作同步
 ar=الإعدادات الفورية وتزامن التعاوني
 

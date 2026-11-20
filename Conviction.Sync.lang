@@ -13,7 +13,6 @@ da=LIVEVÆRDIER & CO-OP-SYNK
 ru=НАСТР. НА ЛЕТУ И СИНХРО
 uk=НАЛАШТ. НАЖИВО, СИНХРО
 zh=实时设置与合作同步
-ar=الإعدادات الفورية وتزامن التعاوني
 
 en=Setting changes apply while you play; in co-op the guest uses the host's settings.
 fr=Les changements s'appliquent en cours de jeu ; en coop, l'invité utilise les réglages de l'hôte.
@@ -27,7 +26,6 @@ da=Ændrede indstillinger gælder, mens du spiller; i co-op bruger gæsten vært
 ru=Изменения настроек применяются прямо в игре; в кооперативе гость использует настройки хоста.
 uk=Зміни налаштувань діють одразу під час гри; у кооперативі гість використовує налаштування хоста.
 zh=设置更改在游戏中即时生效；合作时加入方使用房主的设置。
-ar=تطبق تغييرات الإعدادات أثناء اللعب؛ وفي التعاوني يستخدم الضيف إعدادات المضيف.
 
 en=LIVE SETTINGS
 fr=RÉGLAGES EN DIRECT
@@ -41,7 +39,6 @@ da=LIVEINDSTILLINGER
 ru=НАСТРОЙКИ НА ЛЕТУ
 uk=НАЛАШТУВАННЯ НАЖИВО
 zh=实时设置
-ar=الإعدادات الفورية
 
 en=Changed settings apply at once while you play.
 fr=Les réglages modifiés s'appliquent aussitôt en cours de jeu.
@@ -55,7 +52,6 @@ da=Ændrede indstillinger gælder straks, mens du spiller.
 ru=Измененные настройки сразу применяются в игре.
 uk=Змінені налаштування діють одразу, просто під час гри.
 zh=游戏中更改的设置立即生效。
-ar=تطبق الإعدادات المتغيرة فورا أثناء اللعب.
 
 en=CO-OP SYNC
 fr=SYNCHRO COOP
@@ -69,7 +65,6 @@ da=CO-OP-SYNK
 ru=КООП-СИНХРОНИЗАЦИЯ
 uk=КООП-СИНХРОНІЗАЦІЯ
 zh=合作同步
-ar=تزامن التعاوني
 
 en=In co-op, the guest uses the host's settings for server mods.
 fr=En coop, l'invité utilise les réglages de l'hôte pour les mods serveur.
@@ -83,7 +78,6 @@ da=I co-op bruger gæsten værtens indstillinger for servermods.
 ru=В кооперативе гость использует настройки хоста для серверных модов.
 uk=У кооперативі гість використовує налаштування хоста для серверних модів.
 zh=合作时，加入方的服务器端模组使用房主的设置。
-ar=في التعاوني، يستخدم الضيف إعدادات المضيف لتعديلات الخادم.
 
 en=USE THE HOST'S SETTINGS
 fr=UTILISER LES RÉGLAGES DE L'HÔTE
@@ -97,7 +91,6 @@ da=BRUG VÆRTENS INDSTILLINGER
 ru=НАСТРОЙКИ ХОСТА
 uk=НАЛАШТУВАННЯ ХОСТА
 zh=使用房主设置
-ar=استخدام إعدادات المضيف
 
 en=As a guest, use the host's settings for server mods.
 fr=En tant qu'invité, utilise les réglages de l'hôte pour les mods serveur.
@@ -111,7 +104,6 @@ da=Som gæst: brug værtens indstillinger for servermods.
 ru=Будучи гостем, использовать настройки хоста для серверных модов.
 uk=Як гість, використовувати налаштування хоста для серверних модів.
 zh=作为加入方时，服务器端模组使用房主的设置。
-ar=بصفتك ضيفا، استخدم إعدادات المضيف لتعديلات الخادم.
 
 en=SHARE MY SETTINGS
 fr=PARTAGER MES RÉGLAGES
@@ -125,7 +117,6 @@ da=DEL MINE INDSTILLINGER
 ru=ДЕЛИТЬСЯ НАСТРОЙКАМИ
 uk=НАДСИЛАТИ МОЇ НАЛАШТУВАННЯ
 zh=共享我的设置
-ar=مشاركة إعداداتي
 
 en=As the host, send your settings to the guest.
 fr=En tant qu'hôte, envoie vos réglages à l'invité.
@@ -139,7 +130,6 @@ da=Som vært: send dine indstillinger til gæsten.
 ru=Будучи хостом, отправлять свои настройки гостю.
 uk=Як хост, надсилати свої налаштування гостю.
 zh=作为房主时，将你的设置发送给加入方。
-ar=بصفتك المضيف، أرسل إعداداتك إلى الضيف.
 
 en=KEEP HOST'S SETTINGS FOR RESTART
 fr=GARDER RÉGLAGES HÔTE AU REDÉMARRAGE
@@ -153,7 +143,6 @@ da=BEHOLD VÆRTENS INDSTILLINGER TIL GENSTART
 ru=НАСТРОЙКИ ХОСТА ПОСЛЕ ПЕРЕЗАПУСКА
 uk=НАЛАШТУВАННЯ ХОСТА ПІСЛЯ ПЕРЕЗАПУСКУ
 zh=重启后沿用房主设置
-ar=إبقاء إعدادات المضيف بعد إعادة التشغيل
 
 en=Settings that need a restart use the host's values from the next start.
 fr=Les réglages qui demandent un redémarrage prennent les valeurs de l'hôte au prochain lancement.
@@ -167,7 +156,6 @@ da=Indstillinger, der kræver genstart, bruger værtens værdier fra næste star
 ru=Настройки, требующие перезапуска, берут значения хоста со следующего запуска.
 uk=Налаштування, що потребують перезапуску, беруть значення хоста з наступного запуску.
 zh=需要重启的设置从下次启动起使用房主的值。
-ar=الإعدادات التي تتطلب إعادة تشغيل تستخدم قيم المضيف من التشغيل التالي.
 
 en=SYNC PORT
 fr=PORT DE SYNCHRO
@@ -181,7 +169,6 @@ da=SYNK-PORT
 ru=ПОРТ СИНХРОНИЗАЦИИ
 uk=ПОРТ СИНХРОНІЗАЦІЇ
 zh=同步端口
-ar=منفذ التزامن
 
 en=UDP port for the sync. Both players must use the same one.
 fr=Port UDP de la synchro. Les deux joueurs doivent utiliser le même.
@@ -195,4 +182,3 @@ da=UDP-port til synkroniseringen. Begge spillere skal bruge den samme.
 ru=UDP-порт синхронизации. У обоих игроков он должен совпадать.
 uk=UDP-порт для синхронізації. Обидва гравці мають використовувати той самий.
 zh=用于同步的 UDP 端口。双方必须使用相同端口。
-ar=منفذ UDP للتزامن. يجب أن يستخدم اللاعبان المنفذ نفسه.

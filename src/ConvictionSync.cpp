@@ -937,12 +937,12 @@ std::vector<HostMod> ParseBlob(const std::string& blob) {
             s = t + 1;
         }
         f.push_back(l.substr(s));
-        // The blob comes from the other player: keep it to sane sizes (no real set comes close).
+        // The blob comes from the other player: keep it to sane sizes (DeniableOpsNPCs has ~530 keys).
         if (f[0] == "M" && f.size() >= 3) {
             if (out.size() >= 64 || f[1].size() > 64 || f[2].size() > 64) break;
             out.push_back(HostMod{f[1], f[2], {}});
         } else if (f[0] == "K" && f.size() == 4 && !out.empty()) {
-            if (out.back().keys.size() >= 512 || f[1].size() > 64 || f[2].size() > 64 || f[3].size() > 4096) continue;
+            if (out.back().keys.size() >= 4096 ||f[1].size() > 64 || f[2].size() > 64 || f[3].size() > 4096) continue;
             out.back().keys[Id(f[1], f[2])] = Pin{f[1], f[2], f[3]};
         }
     }

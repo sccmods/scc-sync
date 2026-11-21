@@ -10,7 +10,8 @@
 //
 //   * Finds the other player: the game's own UDP traffic to port 9103 (sendto / WSASendTo in the exe's
 //     import table) gives the peer's address. Whether we are the host is the game's own flag
-//     (byte 0x142DB26, read by 0x7C0C25 = the menu's GetIsHost).
+//     (byte 0x142DB26, read by 0x7C0C25 = the menu's GetIsHost; retail 1.04 addresses, the table
+//     below also has the Ubisoft Connect 2015 ones).
 //   * Talks to the peer's copy of this plugin over its own UDP port (default 9113). The host sends a
 //     list of its server mods (name, ASI hash) with every synced setting; the guest answers with the
 //     digest it has applied, so the host stops resending.
@@ -49,6 +50,8 @@
 #include <string>
 #include <vector>
 
+#include "scc.h"
+
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "bcrypt.lib")
 
@@ -57,29 +60,32 @@ EXTERN_C IMAGE_DOS_HEADER __ImageBase;
 namespace {
 
 // ---------------------------------------------------------------------------------------------
-// Game addresses (Conviction_game.exe 1.04, base 0x400000)
+// Game addresses (Conviction_game.exe, base 0x400000): retail 1.04, Ubisoft Connect 2015; 0 on any
+// other build. Retail values in the comments.
 // ---------------------------------------------------------------------------------------------
-constexpr DWORD VA_IsHostFn = 0x007C0C25;       // movzx eax, byte [0x142DB26]; ret
-constexpr DWORD VA_IsHost = 0x0142DB26;         // 1 after creating a session, 0 after leaving it
-constexpr DWORD VA_SyncSimFn = 0x007C0B5F;      // IsSyncSimRunning
-constexpr DWORD VA_SyncSim = 0x0142DBA0;        // g_SyncSim; running = [+0x7C] == 3
-constexpr DWORD VA_NetCheck = 0x007975B5;       // cmp [0x142DFC4], 0
-constexpr DWORD VA_Networked = 0x0142DFC4;      // nonzero in a networked session
-constexpr DWORD VT_GameEngine = 0x010B7FEC;
+const DWORD VA_IsHostFn = scc::VA(0x007C0C25, 0x007C1097);    // movzx eax, byte [0x142DB26]; ret
+const DWORD VA_IsHost = scc::VA(0x0142DB26, 0x0142EBE6);      // 1 after creating a session, 0 after leaving it
+const DWORD VA_SyncSimFn = scc::VA(0x007C0B5F, 0x007C0FD1);   // IsSyncSimRunning
+const DWORD VA_SyncSim = scc::VA(0x0142DBA0, 0x0142EC60);     // g_SyncSim; running = [+0x7C] == 3
+const DWORD VA_NetCheck = scc::VA(0x007975B5, 0x0079783B);    // cmp [0x142DFC4], 0
+const DWORD VA_Networked = scc::VA(0x0142DFC4, 0x0142F084);   // nonzero in a networked session
+const DWORD VT_GameEngine = scc::VA(0x010B7FEC, 0x010B8044);
 constexpr DWORD SLOT_Tick = 0x5C;               // void __thiscall(engine, float dt), ret 4
-constexpr DWORD FN_Tick = 0x0079F0D9;
-constexpr DWORD IAT_sendto = 0x00F29ADC;
-constexpr DWORD IAT_WSASendTo = 0x00F29AAC;
+const DWORD FN_Tick = scc::VA(0x0079F0D9, 0x0079F601);
+const DWORD IAT_sendto = scc::VA(0x00F29ADC, 0x00F29AC0);
+const DWORD IAT_WSASendTo = scc::VA(0x00F29AAC, 0x00F29AAC);
 
 struct Sig {
     DWORD va;
     const char* hex;
     const char* what;
 };
+const bool kUbi = scc::GameBuild() == scc::BUILD_UBI2015;
 const Sig kSigs[] = {
-    {VA_IsHostFn, "0F B6 05 26 DB 42 01 C3", "IsHost"},
-    {VA_SyncSimFn, "A1 A0 DB 42 01 85 C0 74 0C 33 C9 83 78 7C 03", "IsSyncSimRunning"},
-    {VA_NetCheck, "83 3D C4 DF 42 01 00", "networked-session check"},
+    {VA_IsHostFn, kUbi ? "0F B6 05 E6 EB 42 01 C3" : "0F B6 05 26 DB 42 01 C3", "IsHost"},
+    {VA_SyncSimFn, kUbi ? "A1 60 EC 42 01 85 C0 74 0C 33 C9 83 78 7C 03" : "A1 A0 DB 42 01 85 C0 74 0C 33 C9 83 78 7C 03",
+     "IsSyncSimRunning"},
+    {VA_NetCheck, kUbi ? "83 3D 84 F0 42 01 00" : "83 3D C4 DF 42 01 00", "networked-session check"},
     {FN_Tick, "55 8D 6C 24 8C 81 EC 0C", "UGameEngine::Tick"},
 };
 
@@ -1797,6 +1803,10 @@ bool Install() {
         Log("Unexpected image base; disabled");
         return false;
     }
+    if (scc::GameBuild() == scc::BUILD_UNKNOWN) {
+        Log("Not available on this Conviction_game.exe build (%s); disabled", scc::BuildName(scc::GameBuild()));
+        return false;
+    }
     for (const Sig& s : kSigs)
         if (!CheckBytes(s.va, s.hex)) {
             Log("Signature mismatch at %08lX (%s)", s.va, s.what);
@@ -1865,6 +1875,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
     }
     Log("Conviction.Sync 3 loaded: Enabled=%d UseHostSettings=%d ShareSettings=%d KeepForRestart=%d Port=%d Live=%d",
         g_cfg.enabled, g_cfg.useHost, g_cfg.share, g_cfg.keep, g_cfg.port, g_cfg.live);
+    Log("Game build: %s", scc::BuildName(scc::GameBuild()));
     if (!g_cfg.enabled && !g_cfg.live) return TRUE;
     if (g_cfg.live) RecordBootStamps();
 

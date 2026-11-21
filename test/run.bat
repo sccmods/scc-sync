@@ -17,7 +17,7 @@ for %%D in (host guest) do (
     copy /y "%ROOT%\out\scripts\*.asi" "%OBJ%\%%D\" >nul
     for /d %%M in ("%ROOT%\mods\*") do copy /y "%%M\*.ini" "%OBJ%\%%D\" >nul 2>nul
 )
-cl /nologo /std:c++17 /O1 /MT /W3 /EHsc /wd4996 "%~dp0sync_test.cpp" /Fo"%OBJ%\\" /Fe"%OBJ%\sync_test.exe" ^
+cl /nologo /std:c++17 /O1 /MT /W3 /EHsc /wd4996 /I "%ROOT%\common" "%~dp0sync_test.cpp" /Fo"%OBJ%\\" /Fe"%OBJ%\sync_test.exe" ^
    /link ws2_32.lib bcrypt.lib user32.lib
 if errorlevel 1 exit /b 1
 "%OBJ%\sync_test.exe" "%OBJ%\host" "%OBJ%\guest"

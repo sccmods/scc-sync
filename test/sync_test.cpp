@@ -131,6 +131,12 @@ static void SessionTests(const char* dir) {
     to.sin_port = htons((u_short)g_cfg.gamePorts.front());
     CHECK(g_coopReady && AllowGameTrafficForSession(reinterpret_cast<sockaddr*>(&to), sizeof(to), true),
           "lobby negotiation opens the barrier before the game's blocking level load");
+    g_peers.front().lastGame = GetTickCount() - PEER_TIMEOUT - 1;
+    g_peers.front().nonce = hello.nonce + 1;
+    const DWORD priorHello = g_peers.front().lastHello;
+    OnPacket(reinterpret_cast<const char*>(&hello), sizeof(hello), peer.ip);
+    CHECK(g_peers.front().lastHello == priorHello && !g_peerChanged && g_coopReady,
+          "a restarted peer in another lobby cannot invalidate our session");
     nativeSession = 0;
     g_lastCheck = 0;
     GameThreadUpdate();
@@ -190,7 +196,10 @@ static void CompatibilityTests(const char* hostDir, const char* guestDir) {
     g_peers.push_back(old);
     CHECK(CompatibilityProblem(true, true, now).empty() && GuestsHave(header.digest, now),
           "an expired guest does not block its replacement");
+    old.lastHello = now;
     g_peers = {old};
+    CHECK(!ActivePeer(old, now) && GuestsHave(header.digest, now),
+          "a fresh HELLO from an old lobby cannot keep its departed guest active");
     CHECK(GuestsHave(header.digest, now), "host alone can apply its own live edits after the guest expires");
     g_peers = {peer};
     g_peers[0].lobbySync = false;

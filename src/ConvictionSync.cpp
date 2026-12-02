@@ -729,7 +729,7 @@ void ComposePins(Mod& m) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Profile API hooks: a server mod's INI path → its overlay while one is active
+// Profile API hooks: a server mod's INI path â†’ its overlay while one is active
 // ---------------------------------------------------------------------------------------------
 thread_local bool t_inHook = false;
 
@@ -792,7 +792,7 @@ DWORD WINAPI Hook_Names(LPSTR out, DWORD n, LPCSTR file) {
     return v;
 }
 
-// Classic hot patch: `mov edi, edi` → short jump back into the 5 padding bytes, which jump to the hook.
+// Classic hot patch: `mov edi, edi` â†’ short jump back into the 5 padding bytes, which jump to the hook.
 // The original continues at fn + 2.
 bool HotPatch(const char* name, void* hook, void** real) {
     BYTE* p = reinterpret_cast<BYTE*>(GetProcAddress(GetModuleHandleA("kernel32.dll"), name));
@@ -838,8 +838,8 @@ std::vector<Peer> g_peers;
 SRWLOCK g_peerLock = SRWLOCK_INIT;
 constexpr DWORD PEER_TIMEOUT = 20000;
 bool ActivePeer(const Peer& peer, DWORD now) {
-    return !peer.self && ((peer.lastGame && now - peer.lastGame < PEER_TIMEOUT) ||
-                          (peer.lastHello && now - peer.lastHello < PEER_TIMEOUT));
+    // Sync HELLOs must not keep a peer from a different lobby alive.
+    return !peer.self && peer.lastGame && now - peer.lastGame < PEER_TIMEOUT;
 }
 
 using SendToFn = int(WSAAPI*)(SOCKET, const char*, int, int, const sockaddr*, int);
@@ -1424,7 +1424,7 @@ void OnPacket(const char* buf, int n, DWORD from) {
     if (n >= 5 && !memcmp(buf, "CSYN", 4) && (BYTE)buf[4] != 2) {
         AcquireSRWLockExclusive(&g_peerLock);
         if (!InSession()) { ReleaseSRWLockExclusive(&g_peerLock); return; }
-        for (auto& peer : g_peers) if (peer.ip == from && !peer.self) {
+        for (auto& peer : g_peers) if (peer.ip == from && ActivePeer(peer, GetTickCount())) {
             peer.protocol = (BYTE)buf[4]; peer.ready = false; peer.lastHello = GetTickCount();
             if (peer.inSession && InterlockedCompareExchange(&g_coopReady, 0, 0)) {
                 InterlockedExchange(&g_peerChanged, 1); InterlockedExchange(&g_coopReady, 0);
@@ -1443,7 +1443,7 @@ void OnPacket(const char* buf, int n, DWORD from) {
     for (auto& q : g_peers)
         if (q.ip == from) p = &q;
     if (p && h.nonce == g_nonce) p->self = true;
-    bool known = p && !p->self;
+    bool known = p && ActivePeer(*p, GetTickCount());
     if (known && h.type == 1) {
         if (p->nonce != h.nonce) {
             if (p->nonce && p->inSession && InterlockedCompareExchange(&g_coopReady, 0, 0)) {
@@ -1571,7 +1571,7 @@ DWORD WINAPI NetThread(LPVOID) {
             g_reportedHost = host;
             Log(host ? "You are the session host" : "You are no longer the session host");
         }
-        // Peers with game traffic, and in a networked session also peers only heard on our port (a quiet lobby).
+        // Only current game peers; sync packets alone cannot extend membership.
         bool net = InSession();
         if (!net) continue;
         std::vector<Peer> peers;
@@ -1853,8 +1853,8 @@ void UpdateLock(bool host, bool session, bool match) {
     }
 }
 
-// Host: has every guest applied this offer? Guests that went silent (no HELLO and no game traffic
-// for PEER_TIMEOUT) no longer count.
+// Host: has every current game peer applied this offer? Old lobby peers expire
+// without game traffic, even if their sync port still answers.
 bool GuestsHave(Digest d, DWORD now) {
     bool ok = true;
     AcquireSRWLockShared(&g_peerLock);

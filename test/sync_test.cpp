@@ -120,7 +120,7 @@ static void SessionTests(const char* dir) {
     const auto manifest = BuildBlob(false, true);
     const auto digest = DigestOf(manifest);
     ApplyStagedHost(manifest, 0x0200000A, digest);
-    Peer peer; peer.ip = 0x0200000A; peer.host = peer.ready = peer.inSession = true;
+    Peer peer; peer.ip = 0x0200000A; peer.host = peer.ready = peer.inSession = peer.lobbySync = true;
     peer.lastGame = peer.lastHello = GetTickCount(); peer.protocol = 2; peer.ack = digest;
     Hdr hello = MakeHdr(1, true, digest);
     peer.build = hello.build; peer.image = hello.image;
@@ -178,11 +178,25 @@ static void CompatibilityTests(const char* hostDir, const char* guestDir) {
     CHECK(!SafeReload(FailedReload, &code) && SafeReload(GoodReload, &code), "reload return value respected");
     const DWORD now = GetTickCount();
     Peer peer; peer.ip = 0x0200000A; peer.lastGame = peer.lastHello = now; peer.inSession = true;
-    peer.protocol = 2; peer.ready = true; peer.host = false;
+    peer.protocol = 2; peer.ready = peer.lobbySync = true; peer.host = false;
     Hdr header = MakeHdr(1, false, DigestOf(manifest));
     peer.build = header.build; peer.image = header.image; peer.ack = header.digest;
     g_offerDigest = header.digest; g_peers = {peer};
     CHECK(CompatibilityProblem(true, true, now).empty(), "host ready only for matching guest");
+    CHECK(GuestsHave(header.digest, now), "present matching guest acknowledges the offer");
+    Peer old = peer; old.ip += 1;
+    old.lastGame = old.lastHello = now - PEER_TIMEOUT - 1;
+    old.ready = false;
+    g_peers.push_back(old);
+    CHECK(CompatibilityProblem(true, true, now).empty() && GuestsHave(header.digest, now),
+          "an expired guest does not block its replacement");
+    g_peers = {old};
+    CHECK(GuestsHave(header.digest, now), "host alone can apply its own live edits after the guest expires");
+    g_peers = {peer};
+    g_peers[0].lobbySync = false;
+    CHECK(CompatibilityProblem(true, true, now).find("update") != std::string::npos && !GuestsHave(header.digest, now),
+          "older peers get an update message instead of an endless lobby wait");
+    g_peers[0].lobbySync = true;
     g_peers[0].restart = true;
     CHECK(CompatibilityProblem(true, true, now).find("restart") != std::string::npos, "guest restart blocks readiness");
     g_peers[0].restart = false; g_peers[0].ack ^= 1;

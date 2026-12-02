@@ -830,12 +830,17 @@ struct Peer {
     BYTE protocol = 0;
     bool ready = false;
     bool manual = false;
+    bool lobbySync = false;
     DWORD nonce = 0, build = 0, image = 0;
     bool inSession = false;
 };
 std::vector<Peer> g_peers;
 SRWLOCK g_peerLock = SRWLOCK_INIT;
 constexpr DWORD PEER_TIMEOUT = 20000;
+bool ActivePeer(const Peer& peer, DWORD now) {
+    return !peer.self && ((peer.lastGame && now - peer.lastGame < PEER_TIMEOUT) ||
+                          (peer.lastHello && now - peer.lastHello < PEER_TIMEOUT));
+}
 
 using SendToFn = int(WSAAPI*)(SOCKET, const char*, int, int, const sockaddr*, int);
 using WSASendToFn = int(WSAAPI*)(SOCKET, LPWSABUF, DWORD, LPDWORD, DWORD, const sockaddr*, int, LPWSAOVERLAPPED,
@@ -935,7 +940,9 @@ bool Networked() {
 }
 bool InSession() {
     __try {
-        return g_sessionFlag && *reinterpret_cast<volatile DWORD*>(g_sessionFlag) != 0;
+        // Keep negotiation alive for teardown too, until the send barrier's
+        // narrower networked-level flag has cleared.
+        return (g_sessionFlag && *reinterpret_cast<volatile DWORD*>(g_sessionFlag) != 0) || Networked();
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -1416,6 +1423,7 @@ void OnPacket(const char* buf, int n, DWORD from) {
     if (!InSession()) return;
     if (n >= 5 && !memcmp(buf, "CSYN", 4) && (BYTE)buf[4] != 2) {
         AcquireSRWLockExclusive(&g_peerLock);
+        if (!InSession()) { ReleaseSRWLockExclusive(&g_peerLock); return; }
         for (auto& peer : g_peers) if (peer.ip == from && !peer.self) {
             peer.protocol = (BYTE)buf[4]; peer.ready = false; peer.lastHello = GetTickCount();
             if (peer.inSession && InterlockedCompareExchange(&g_coopReady, 0, 0)) {
@@ -1430,6 +1438,7 @@ void OnPacket(const char* buf, int n, DWORD from) {
     memcpy(&h, buf, sizeof(h));
     if (memcmp(h.magic, "CSYN", 4) != 0 || h.ver != 2 || h.host > 1 || (h.type != 1 && h.type != 2)) return;
     AcquireSRWLockExclusive(&g_peerLock);
+    if (!InSession()) { ReleaseSRWLockExclusive(&g_peerLock); return; }
     Peer* p = nullptr;
     for (auto& q : g_peers)
         if (q.ip == from) p = &q;
@@ -1447,6 +1456,7 @@ void OnPacket(const char* buf, int n, DWORD from) {
         }
         p->nonce = h.nonce; p->protocol = h.ver; p->build = h.build; p->image = h.image;
         p->ready = (h.pad & 2) != 0; p->manual = (h.pad & 4) != 0;
+        p->lobbySync = (h.pad & 8) != 0;
         if (!p->lastHello || p->host != (h.host != 0)) {
             char s[32];
             in_addr a;
@@ -1563,10 +1573,11 @@ DWORD WINAPI NetThread(LPVOID) {
         }
         // Peers with game traffic, and in a networked session also peers only heard on our port (a quiet lobby).
         bool net = InSession();
+        if (!net) continue;
         std::vector<Peer> peers;
         AcquireSRWLockShared(&g_peerLock);
         for (auto& p : g_peers)
-            if (!p.self && (now - p.lastGame < PEER_TIMEOUT || (net && p.lastHello && now - p.lastHello < PEER_TIMEOUT)))
+            if (ActivePeer(p, now))
                 peers.push_back(p);
         ReleaseSRWLockShared(&g_peerLock);
         if (peers.empty()) continue;
@@ -1581,6 +1592,7 @@ DWORD WINAPI NetThread(LPVOID) {
         }
         Hdr hello = MakeHdr(1, host, host ? blobDigest : LoadDigest(g_appliedDigest));
         if (!host && g_restartFlag) hello.pad = 1;
+        hello.pad |= 8;  // lobby preflight; older protocol-2 peers ignore this bit
         if ((host && InterlockedCompareExchange(&g_coopReady, 0, 0)) || (!host && hello.digest && !g_restartFlag)) hello.pad |= 2;
         if (host && !g_cfg.share) hello.pad |= 4;
         for (auto& p : peers) {
@@ -1844,17 +1856,16 @@ void UpdateLock(bool host, bool session, bool match) {
 // Host: has every guest applied this offer? Guests that went silent (no HELLO and no game traffic
 // for PEER_TIMEOUT) no longer count.
 bool GuestsHave(Digest d, DWORD now) {
-    bool ok = true, found = false;
+    bool ok = true;
     AcquireSRWLockShared(&g_peerLock);
     for (auto& p : g_peers)
-        if (!p.self && (p.inSession || (p.lastGame && now - p.lastGame < PEER_TIMEOUT))) {
-            found = true;
-            ok &= !p.host && p.protocol == 2 && p.lastHello && now - p.lastHello < PEER_TIMEOUT &&
+        if (ActivePeer(p, now)) {
+            ok &= !p.host && p.protocol == 2 && p.lobbySync && p.lastHello && now - p.lastHello < PEER_TIMEOUT &&
                   p.build == (kUbi ? 0x55DC9376u : 0x4BF6EA5Eu) && p.image == (kUbi ? 0x1122000u : 0x1121000u) &&
                   !p.restart && p.ready && p.ack == d;
         }
     ReleaseSRWLockShared(&g_peerLock);
-    return ok && found;
+    return ok;  // a host alone can apply its own live edits
 }
 
 // Called on the game thread. The guest first acknowledges its running setup;
@@ -1877,11 +1888,11 @@ std::string CompatibilityProblem(bool host, bool session, DWORD now) {
     std::string problem;
     AcquireSRWLockShared(&g_peerLock);
     for (auto& peer : g_peers) {
-        if (peer.self || (!peer.inSession && (!peer.lastGame || now - peer.lastGame >= PEER_TIMEOUT))) continue;
+        if (!ActivePeer(peer, now)) continue;
         found = true;
         if (!peer.lastHello || now - peer.lastHello >= PEER_TIMEOUT) {
             problem = "No co-op sync reply. Install/enable LIVE SETTINGS & CO-OP SYNC on both PCs and allow its UDP port.";
-        } else if (peer.protocol != 2) {
+        } else if (peer.protocol != 2 || !peer.lobbySync) {
             problem = "Different sync protocol; update LIVE SETTINGS & CO-OP SYNC on both PCs.";
         } else if (peer.build != (kUbi ? 0x55DC9376u : 0x4BF6EA5Eu) || peer.image != (kUbi ? 0x1122000u : 0x1121000u)) {
             problem = "Different game build; use the same Conviction release on both PCs.";
@@ -2142,12 +2153,14 @@ bool Install() {
             Log("Signature mismatch at %08lX (%s)", s.va, s.what);
             return false;
         }
-    g_sessionFlag = sync_session::FromImage(reinterpret_cast<BYTE*>(GetModuleHandleA(nullptr)), VA_IsHost);
-    if (!g_sessionFlag) {
-        Log("Native co-op session writers differ; no settings sync");
-        return false;
+    if (g_cfg.enabled) {
+        g_sessionFlag = sync_session::FromImage(reinterpret_cast<BYTE*>(GetModuleHandleA(nullptr)), VA_IsHost);
+        if (!g_sessionFlag) {
+            Log("Native co-op session writers unavailable; no settings sync");
+            return false;
+        }
+        Log("Native co-op session flag: %08lX", g_sessionFlag);
     }
-    Log("Native co-op session flag: %08lX", g_sessionFlag);
     const DWORD* vt = reinterpret_cast<const DWORD*>(VT_GameEngine);
     DWORD tick = vt[SLOT_Tick / 4];
     if (tick != FN_Tick) {
@@ -2168,14 +2181,16 @@ bool Install() {
         Log("Can't redirect the mods' INI reads: no settings sync");
         return false;
     }
-    void* real = nullptr;
-    ok = PatchIat(IAT_sendto, reinterpret_cast<void*>(&Hook_sendto), &real);
-    g_realSendTo = reinterpret_cast<SendToFn>(real);
-    ok = ok && PatchIat(IAT_WSASendTo, reinterpret_cast<void*>(&Hook_WSASendTo), &real);
-    g_realWSASendTo = reinterpret_cast<WSASendToFn>(real);
-    if (!ok || !g_realSendTo || !g_realWSASendTo) {
-        Log("Can't watch the game's network traffic: no settings sync");
-        return false;
+    if (g_cfg.enabled) {
+        void* real = nullptr;
+        ok = PatchIat(IAT_sendto, reinterpret_cast<void*>(&Hook_sendto), &real);
+        g_realSendTo = reinterpret_cast<SendToFn>(real);
+        ok = ok && PatchIat(IAT_WSASendTo, reinterpret_cast<void*>(&Hook_WSASendTo), &real);
+        g_realWSASendTo = reinterpret_cast<WSASendToFn>(real);
+        if (!ok || !g_realSendTo || !g_realWSASendTo) {
+            Log("Can't watch the game's network traffic: no settings sync");
+            return false;
+        }
     }
     auto p = reinterpret_cast<DWORD*>(VT_GameEngine + SLOT_Tick);
     DWORD old;

@@ -17,5 +17,9 @@ build/
 # Editor leftovers
 *.bak
 *.tmp
+.sync/
+.log/
+HostSettings.txt
+Status.txt
 .vs/
 .vscode/

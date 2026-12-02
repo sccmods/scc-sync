@@ -312,6 +312,7 @@ struct Entry {
     std::string sec, key, value;  // value as GetPrivateProfileString sees it (trimmed)
     bool synced = true;
     bool restart = false;
+    bool master = false;
     // What the `;@` line allows, used to check values from the other player.
     char ctl = 0;                 // 's' switch, 'c' choice, 'f' field, 'k' key, 0 none
     std::vector<std::string> choices;
@@ -321,6 +322,7 @@ struct Entry {
 
 struct Ini {
     bool server = false;
+    bool duplicateKeys = false;
     std::vector<std::string> lines;  // without line ends
     bool crlf = true;
     std::vector<Entry> entries;      // first occurrence of each section/key only
@@ -386,6 +388,7 @@ Ini ParseIni(const std::string& text) {
         size_t eq = ini.lines[i].find('=');
         if (eq != std::string::npos && eq > 0) {
             std::string key = Trim(ini.lines[i].substr(0, eq));
+            if (!key.empty() && seen[Id(sec, key)]) ini.duplicateKeys = true;
             if (!key.empty() && !seen[Id(sec, key)]) {
                 seen[Id(sec, key)] = true;
                 Entry en;
@@ -396,6 +399,7 @@ Ini ParseIni(const std::string& text) {
                 en.synced = !secLocal && !AnyFlag(keyMeta, "local") && !AnyFlag(keyMeta, "key") &&
                             !AnyFlag(keyMeta, "solo");
                 en.restart = AnyFlag(keyMeta, "restart");
+                en.master = AnyFlag(keyMeta, "master");
                 for (auto& a : keyMeta) {
                     if (HasFlag(a, "switch")) en.ctl = 's';
                     else if (HasFlag(a, "field")) en.ctl = 'f';
@@ -442,8 +446,9 @@ struct Mod {
     std::string iniPath;    // as found
     std::string iniLower;   // full, lower case
     std::string overlay;    // scripts\.sync\<stem>.ini
-    std::string asiHash;    // 16 hex digits
+    std::string asiHash;    // full SHA-256, 64 hex digits
     bool hasReload = false;
+    bool iniReadable = false;
     // Parsed real file (refreshed when it changes).
     ULONGLONG stamp = 0;
     Ini ini;
@@ -462,6 +467,22 @@ struct Mod {
 
 std::vector<Mod> g_mods;
 SRWLOCK g_modLock = SRWLOCK_INIT;
+std::vector<std::string> g_localProblems;
+bool g_reloadFailed = false;
+volatile LONG g_coopReady = 0;
+volatile LONG g_peerChanged = 0;
+std::string g_compatibility = "Waiting for the other player's co-op sync.";
+
+int KnownServer(const std::string& stem) {
+    struct Known { const char* stem; bool server; };
+#define SCC_COOP_MOD(stem, server) {stem, server},
+    static const Known known[] = {
+#include "coop-mods.inc"
+    };
+#undef SCC_COOP_MOD
+    for (const auto& k : known) if (!_stricmp(k.stem, stem.c_str())) return k.server ? 1 : 0;
+    return -1;
+}
 
 // Pins are layered: host values (guest), the restart-only values saved from the last host, and the
 // session lock (which wins while a networked session runs: the values both PCs agreed on).
@@ -483,10 +504,11 @@ Mod* FindMod(const std::string& stem) {
 
 void RefreshIni(Mod& m) {
     ULONGLONG st = 0;
-    if (!FileStamp(m.iniPath.c_str(), st)) return;
+    if (!FileStamp(m.iniPath.c_str(), st)) { m.iniReadable = false; return; }
+    m.iniReadable = true;
     if (st == m.stamp && !m.ini.lines.empty()) return;
     std::string text;
-    if (!ReadFile(m.iniPath.c_str(), text)) return;
+    if (!ReadFile(m.iniPath.c_str(), text)) { m.iniReadable = false; return; }
     m.ini = ParseIni(text);
     m.stamp = st;
 }
@@ -597,6 +619,7 @@ std::map<std::string, Pin> Offer(Mod& m) {
 bool BuildOverlay(Mod& m) {
     if (!m.pinned) {
         m.overlayActive = false;
+        m.overlayFailAt = 0;
         return true;
     }
     const Ini& ini = m.ini;
@@ -670,6 +693,7 @@ bool BuildOverlay(Mod& m) {
     }
     m.overlayActive = true;
     m.overlayStamp = m.stamp;
+    m.overlayFailAt = 0;
     return true;
 }
 
@@ -794,12 +818,18 @@ bool HotPatch(const char* name, void* hook, void** real) {
 struct Peer {
     DWORD ip = 0;          // network order
     DWORD lastGame = 0;    // GetTickCount of the last game packet to it
+    DWORD firstGame = 0;
     DWORD lastHello = 0;   // last HELLO from it
     bool host = false;     // its last HELLO said it is the host
     Digest ack = 0;        // digest it reported (guest: applied host digest)
     DWORD lastData = 0;    // last time we sent it our settings
     bool self = false;     // our own address (our HELLO came back)
     bool restart = false;  // guest: the host's restart-only values differ from what it runs
+    BYTE protocol = 0;
+    bool ready = false;
+    bool manual = false;
+    DWORD nonce = 0, build = 0, image = 0;
+    bool inSession = false;
 };
 std::vector<Peer> g_peers;
 SRWLOCK g_peerLock = SRWLOCK_INIT;
@@ -810,6 +840,22 @@ using WSASendToFn = int(WSAAPI*)(SOCKET, LPWSABUF, DWORD, LPDWORD, DWORD, const 
                                  LPWSAOVERLAPPED_COMPLETION_ROUTINE);
 SendToFn g_realSendTo = nullptr;
 WSASendToFn g_realWSASendTo = nullptr;
+
+bool Networked();
+bool AllowGameTrafficForSession(const sockaddr* to, int len, bool networked) {
+    if (!to || len < (int)sizeof(sockaddr_in) || to->sa_family != AF_INET) return true;
+    const auto* address = reinterpret_cast<const sockaddr_in*>(to);
+    int port = ntohs(address->sin_port);
+    if (std::find(g_cfg.gamePorts.begin(), g_cfg.gamePorts.end(), port) == g_cfg.gamePorts.end()) return true;
+    DWORD ip = address->sin_addr.s_addr;
+    BYTE first = (BYTE)ip, last = (BYTE)(ip >> 24);
+    if (!ip || ip == INADDR_BROADCAST || last == 255 || first == 127 || first >= 224) return true;
+    // Discovery and session establishment teach both plugins the peer's address.
+    // Once the game marks the session networked, no gameplay datagram can pass
+    // until both sides have acknowledged the same running setup.
+    return !networked || InterlockedCompareExchange(&g_coopReady, 0, 0) != 0;
+}
+bool AllowGameTraffic(const sockaddr* to, int len) { return AllowGameTrafficForSession(to, len, Networked()); }
 
 void NotePeer(const sockaddr* to, int len) {
     if (!to || len < (int)sizeof(sockaddr_in) || to->sa_family != AF_INET) return;
@@ -836,18 +882,21 @@ void NotePeer(const sockaddr* to, int len) {
         for (auto& q : g_peers)
             if (q.ip == ip) p = &q;
     }
-    if (p) p->lastGame = now;
+    if (p) { p->lastGame = now; if (!p->firstGame) p->firstGame = now; if (Networked()) p->inSession = true; }
     ReleaseSRWLockExclusive(&g_peerLock);
 }
 
 int WSAAPI Hook_sendto(SOCKET s, const char* buf, int len, int flags, const sockaddr* to, int tolen) {
     NotePeer(to, tolen);
+    if (!AllowGameTraffic(to, tolen)) { WSASetLastError(WSAEWOULDBLOCK); return SOCKET_ERROR; }
     return g_realSendTo(s, buf, len, flags, to, tolen);
 }
 
 int WSAAPI Hook_WSASendTo(SOCKET s, LPWSABUF b, DWORD n, LPDWORD sent, DWORD flags, const sockaddr* to, int tolen,
                           LPWSAOVERLAPPED ov, LPWSAOVERLAPPED_COMPLETION_ROUTINE cr) {
     NotePeer(to, tolen);
+    // This operation was not queued: do not fabricate an overlapped completion.
+    if (!AllowGameTraffic(to, tolen)) { if (sent) *sent = 0; WSASetLastError(WSAEWOULDBLOCK); return SOCKET_ERROR; }
     return g_realWSASendTo(s, b, n, sent, flags, to, tolen, ov, cr);
 }
 
@@ -899,16 +948,28 @@ bool HavePeer() {
 // Settings blob: "M\t<stem>\t<asi hash>\n" then "K\t<section>\t<key>\t<value>\n" per synced key
 // ---------------------------------------------------------------------------------------------
 // offer: what a host sends (Offer); otherwise the values in effect now (Effective).
-std::string BuildBlob(bool offer) {
-    std::string blob;
+bool ActiveSettings(const Mod& mod, const std::map<std::string, Pin>& settings) {
+    for (const auto& e : mod.ini.entries) if (e.master && e.synced) {
+        auto value = settings.find(Id(e.sec, e.key));
+        if (value != settings.end() && value->second.value == "0") return false;
+    }
+    return true;
+}
+
+#include "CoopLoose.h"
+
+std::string BuildBlob(bool offer, bool running = false) {
+    std::string blob = "L\t" + LooseDigest() + "\n";
     AcquireSRWLockExclusive(&g_modLock);
     std::vector<Mod*> order;
     for (auto& m : g_mods) order.push_back(&m);
     std::sort(order.begin(), order.end(), [](Mod* a, Mod* b) { return Lower(a->stem) < Lower(b->stem); });
     for (Mod* m : order) {
         RefreshIni(*m);
+        auto settings = offer ? Offer(*m) : running ? Running(*m) : Effective(*m);
+        if (!ActiveSettings(*m, settings)) continue;
         blob += "M\t" + m->stem + "\t" + m->asiHash + "\n";
-        for (auto& [id, p] : offer ? Offer(*m) : Effective(*m))
+        for (auto& [id, p] : settings)
             blob += "K\t" + p.sec + "\t" + p.key + "\t" + p.value + "\n";
     }
     ReleaseSRWLockExclusive(&g_modLock);
@@ -956,7 +1017,92 @@ std::string g_staged;          // complete host blob waiting for the game thread
 DWORD g_stagedFrom = 0;
 Digest g_stagedDigest = 0;
 SRWLOCK g_stageLock = SRWLOCK_INIT;
-volatile LONG64 g_appliedDigest = 0;  // host blob the guest has processed (reported back in HELLO)
+bool HexDigest(const std::string& value) {
+    return value.size() == 64 && std::all_of(value.begin(), value.end(), [](unsigned char c) { return isxdigit(c) != 0; });
+}
+
+bool ValidManifest(const std::string& blob) {
+    if (blob.empty() || blob.size() > 256 * 1024) return false;
+    size_t at = 0; bool loose = false; std::string mod;
+    std::map<std::string, bool> mods, keys;
+    unsigned keyCount = 0;
+    while (at < blob.size()) {
+        size_t end = blob.find('\n', at);
+        if (end == std::string::npos) end = blob.size();
+        std::string line = blob.substr(at, end - at); at = end + 1;
+        if (line.empty() || line.size() > 8192) return false;
+        for (unsigned char c : line) if ((c < 0x20 && c != '\t') || c == 0x7F) return false;
+        std::vector<std::string> fields;
+        size_t from = 0;
+        for (;;) {
+            size_t tab = line.find('\t', from);
+            fields.push_back(line.substr(from, tab == std::string::npos ? tab : tab - from));
+            if (tab == std::string::npos) break;
+            if (fields.size() >= 4) return false;
+            from = tab + 1;
+        }
+        if (fields[0] == "L" && fields.size() == 2 && !loose && mods.empty()) {
+            if (fields[1] != "-" && !HexDigest(fields[1])) return false;
+            loose = true;
+        } else if (fields[0] == "M" && fields.size() == 3 && loose) {
+            const auto& stem = fields[1];
+            if (stem.empty() || stem.size() > 64 || !isalnum((unsigned char)stem[0]) || !HexDigest(fields[2]) || mods.size() >= 64) return false;
+            for (unsigned char c : stem) if (!(c < 128 && (isalnum(c) || c == '.' || c == '_' || c == '-'))) return false;
+            mod = Lower(stem); if (mods[mod]) return false; mods[mod] = true;
+            keys.clear(); keyCount = 0;
+        } else if (fields[0] == "K" && fields.size() == 4 && !mod.empty()) {
+            if (fields[1].empty() || fields[2].empty() || fields[1].size() > 64 || fields[2].size() > 64 || fields[3].size() > 4096 || ++keyCount > 4096) return false;
+            std::string id = Id(fields[1], fields[2]); if (keys[id]) return false; keys[id] = true;
+        } else return false;
+    }
+    return loose;
+}
+
+std::vector<std::string> CheckCompatibility(const std::string& blob) {
+    std::vector<std::string> issues;
+    if (!ValidManifest(blob)) { issues.push_back("Invalid host manifest; update LIVE SETTINGS & CO-OP SYNC on both PCs."); return issues; }
+    const auto line = blob.find('\n');
+    if (blob.substr(2, line - 2) != LooseDigest()) issues.push_back("Gameplay loose files differ; install the same loose-file pack on both PCs.");
+    auto host = ParseBlob(blob);
+    AcquireSRWLockShared(&g_modLock);
+    for (const auto& problem : g_localProblems) issues.push_back(problem);
+    for (const auto& mod : g_mods)
+        if (!mod.iniReadable || mod.ini.duplicateKeys || !mod.ini.server)
+            issues.push_back("Missing, invalid or duplicate INI entries: " + mod.stem + ". Reinstall it and restart.");
+    if (g_reloadFailed) issues.push_back("A mod could not reload its settings; restart the game.");
+    for (const auto& remote : host) {
+        Mod* local = FindMod(remote.stem);
+        if (!local) { issues.push_back("Missing mod: " + remote.stem + ". Install it from the manager and restart."); continue; }
+        if (_stricmp(local->asiHash.c_str(), remote.hash.c_str())) {
+            issues.push_back("Different mod version: " + local->stem + ". Install the same public release on both PCs."); continue;
+        }
+        bool invalid = false;
+        for (const auto& item : remote.keys) {
+            Pin safe; const char* why = "";
+            if (!SafeValue(*local, item.second, safe, why) || safe.value != item.second.value) { invalid = true; break; }
+        }
+        for (const auto& entry : local->ini.entries)
+            if (entry.synced && !remote.keys.count(Id(entry.sec, entry.key))) invalid = true;
+        if (invalid) issues.push_back("Settings schema or value differs: " + local->stem + ". Update its INI on both PCs.");
+    }
+    for (auto& local : g_mods) {
+        if (!ActiveSettings(local, Running(local))) continue;
+        if (std::none_of(host.begin(), host.end(), [&](const HostMod& remote) { return !_stricmp(remote.stem.c_str(), local.stem.c_str()); }))
+            issues.push_back("Extra gameplay mod: " + local.stem + ". Disable it or install it on the host, then restart.");
+    }
+    ReleaseSRWLockShared(&g_modLock);
+    return issues;
+}
+
+std::string JoinProblems(const std::vector<std::string>& issues) {
+    std::string out;
+    for (const auto& issue : issues) { if (out.size() + issue.size() > 3000) break; out += (out.empty() ? "" : "; ") + issue; }
+    return out;
+}
+
+volatile LONG64 g_appliedDigest = 0;  // only a fully compatible, running setup is acknowledged
+volatile LONG64 g_seenHostDigest = 0;
+std::string g_hostManifest, g_setupProblem;
 DWORD g_hostIp = 0;            // host whose values are applied
 volatile bool g_reportedHost = false;
 volatile bool g_restartFlag = false;  // guest: told to the host in HELLO
@@ -971,14 +1117,21 @@ Digest g_offerDigest = 0;
 SRWLOCK g_offerLock = SRWLOCK_INIT;
 Digest g_agreedDigest = 0;     // offer the host runs (every guest has applied it)
 
-void CallReload(Mod& m) {
+bool CallReload(Mod& m) {
     HMODULE h = GetModuleHandleA(m.asiName.c_str());
     auto fn = h ? reinterpret_cast<int(__cdecl*)()>(GetProcAddress(h, "ConvictionReload")) : nullptr;
-    if (!fn) return;
+    if (!fn) {
+#ifdef SYNC_TEST
+        return true; // offline tests model a loaded plugin without loading game code
+#else
+        return false;
+#endif
+    }
     __try {
-        fn();
+        return fn() != 0;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Log("%s: ConvictionReload crashed (exception %08lX)", m.stem.c_str(), GetExceptionCode());
+        return false;
     }
 }
 
@@ -1015,7 +1168,7 @@ void Recompose(const char* reason) {
         RefreshIni(m);
         auto before = Effective(m);
         ComposePins(m);
-        BuildOverlay(m);
+        if (!BuildOverlay(m)) { g_reloadFailed = true; continue; }
         auto after = Effective(m);
         if (before.size() == after.size() &&
             std::equal(before.begin(), before.end(), after.begin(), [](auto& a, auto& b) {
@@ -1044,7 +1197,7 @@ void Recompose(const char* reason) {
         Log("%s: %d setting(s) changed (%s)%s", c.m->stem.c_str(), c.changed, reason,
             c.m->hasReload ? "; reloading" : "; this mod has no ConvictionReload");
         if (!c.m->hasReload) continue;
-        CallReload(*c.m);
+        if (!CallReload(*c.m)) { g_reloadFailed = true; continue; }
         AcquireSRWLockExclusive(&g_modLock);
         c.m->lastReload = Effective(*c.m);
         c.m->reloaded = true;
@@ -1053,6 +1206,7 @@ void Recompose(const char* reason) {
 }
 
 std::vector<std::string> g_restartNeeded;  // mods whose host values need a restart (game thread)
+std::vector<std::string> g_restoreRestart;
 std::string g_restartDetail;               // "Mod [Sec] Key" list for the log
 
 // Game thread, when a match starts or the restart state changes: say loudly that co-op will desync.
@@ -1064,13 +1218,13 @@ void WarnRestart(bool host, bool matchStart) {
         ReleaseSRWLockShared(&g_peerLock);
         if (!peer) return;
         Log("%sThe guest must restart the game: your restart-only settings differ from what it runs. This co-op "
-            "match WILL go out of sync. Leave, let the guest restart, then host again.",
-            matchStart ? "MATCH STARTED, OUT OF SYNC: " : "");
+            "session is blocked. Leave, let the guest restart, then host again.",
+            matchStart ? "CO-OP BLOCKED: " : "");
     } else {
         if (g_restartNeeded.empty()) return;
         Log("%sRestart the game: the host's settings for %s only take effect at the next start. This co-op "
-            "match WILL go out of sync until you restart%s",
-            matchStart ? "MATCH STARTED, OUT OF SYNC: " : "", g_restartDetail.c_str(),
+            "session is blocked until you restart%s",
+            matchStart ? "CO-OP BLOCKED: " : "", g_restartDetail.c_str(),
             g_cfg.keep ? " (they are saved for the next start)." : ".");
     }
     MessageBeep(MB_ICONWARNING);
@@ -1129,7 +1283,7 @@ void ApplyHostBlob(const std::string& blob, DWORD from) {
     for (auto& m : g_mods) {
         bool found = false;
         for (auto& h : host) found |= _stricmp(h.stem.c_str(), m.stem.c_str()) == 0;
-        if (!found) Log("  You run %s; the host doesn't: co-op may go out of sync", m.stem.c_str());
+        if (!found && ActiveSettings(m, Running(m))) Log("  You run %s; the host doesn't: co-op is blocked", m.stem.c_str());
     }
     ReleaseSRWLockShared(&g_modLock);
 
@@ -1183,6 +1337,7 @@ struct Hdr {
     BYTE pad;
     DWORD nonce;    // per process, to recognise our own packets
     Digest digest;  // HELLO: host = its settings digest, guest = digest it applied. DATA: blob digest.
+    DWORD build, image;
 };
 struct DataHdr {
     Hdr h;
@@ -1192,6 +1347,7 @@ struct DataHdr {
 #pragma pack(pop)
 constexpr int CHUNK = 1024;
 DWORD g_nonce = 0;
+volatile LONG g_networkFailed = 0;
 SOCKET g_sock = INVALID_SOCKET;
 
 struct Assembly {
@@ -1215,11 +1371,13 @@ void SendTo(DWORD ip, const void* p, int n) {
 Hdr MakeHdr(BYTE type, bool host, Digest d) {
     Hdr h{};
     memcpy(h.magic, "CSYN", 4);
-    h.ver = 1;
+    h.ver = 2;
     h.type = type;
     h.host = host ? 1 : 0;
     h.nonce = g_nonce;
     h.digest = d;
+    h.build = kUbi ? 0x55DC9376 : 0x4BF6EA5E;
+    h.image = kUbi ? 0x1122000 : 0x1121000;
     return h;
 }
 
@@ -1242,10 +1400,21 @@ void SendBlob(DWORD ip, const std::string& blob, Digest d) {
 }
 
 void OnPacket(const char* buf, int n, DWORD from) {
+    if (n >= 5 && !memcmp(buf, "CSYN", 4) && (BYTE)buf[4] != 2) {
+        AcquireSRWLockExclusive(&g_peerLock);
+        for (auto& peer : g_peers) if (peer.ip == from && !peer.self) {
+            peer.protocol = (BYTE)buf[4]; peer.ready = false; peer.lastHello = GetTickCount();
+            if (peer.inSession && InterlockedCompareExchange(&g_coopReady, 0, 0)) {
+                InterlockedExchange(&g_peerChanged, 1); InterlockedExchange(&g_coopReady, 0);
+            }
+        }
+        ReleaseSRWLockExclusive(&g_peerLock);
+        return;
+    }
     if (n < (int)sizeof(Hdr)) return;
     Hdr h;
     memcpy(&h, buf, sizeof(h));
-    if (memcmp(h.magic, "CSYN", 4) != 0 || h.ver != 1) return;
+    if (memcmp(h.magic, "CSYN", 4) != 0 || h.ver != 2 || h.host > 1 || (h.type != 1 && h.type != 2)) return;
     AcquireSRWLockExclusive(&g_peerLock);
     Peer* p = nullptr;
     for (auto& q : g_peers)
@@ -1253,6 +1422,17 @@ void OnPacket(const char* buf, int n, DWORD from) {
     if (p && h.nonce == g_nonce) p->self = true;
     bool known = p && !p->self;
     if (known && h.type == 1) {
+        if (p->nonce != h.nonce) {
+            if (p->nonce && p->inSession && InterlockedCompareExchange(&g_coopReady, 0, 0)) {
+                InterlockedExchange(&g_peerChanged, 1); InterlockedExchange(&g_coopReady, 0);
+            }
+            p->lastData = 0; p->ready = false;
+            if (h.host && g_hostIp == from) {
+                StoreDigest(g_seenHostDigest, 0); StoreDigest(g_appliedDigest, 0);
+            }
+        }
+        p->nonce = h.nonce; p->protocol = h.ver; p->build = h.build; p->image = h.image;
+        p->ready = (h.pad & 2) != 0; p->manual = (h.pad & 4) != 0;
         if (!p->lastHello || p->host != (h.host != 0)) {
             char s[32];
             in_addr a;
@@ -1271,16 +1451,18 @@ void OnPacket(const char* buf, int n, DWORD from) {
         if (restart != p->restart) {
             p->restart = restart;
             ReleaseSRWLockExclusive(&g_peerLock);
-            Log(restart ? "The guest needs a game restart for your restart-only settings: co-op will go out of sync "
+            Log(restart ? "The guest needs a game restart for your restart-only settings: co-op is blocked "
                           "until it restarts"
                         : "The guest runs your restart-only settings now");
             if (restart) MessageBeep(MB_ICONWARNING);
             AcquireSRWLockExclusive(&g_peerLock);
         }
     }
+    bool dataPeer = known && p->host && p->nonce == h.nonce && p->protocol == 2 &&
+                    p->build == (kUbi ? 0x55DC9376u : 0x4BF6EA5Eu) && p->image == (kUbi ? 0x1122000u : 0x1121000u);
     ReleaseSRWLockExclusive(&g_peerLock);
     if (!known || h.type != 2 || !h.host || n < (int)sizeof(DataHdr)) return;
-    if (IsHost() || !g_cfg.useHost) return;
+    if (IsHost() || !dataPeer) return;
 
     DataHdr dh;
     memcpy(&dh, buf, sizeof(dh));
@@ -1314,7 +1496,7 @@ void OnPacket(const char* buf, int n, DWORD from) {
         }
         return;
     }
-    if (d == LoadDigest(g_appliedDigest)) return;
+    if (!ValidManifest(blob) || d == LoadDigest(g_appliedDigest)) return;
     AcquireSRWLockExclusive(&g_stageLock);
     if (g_stagedDigest != d) {
         g_staged = blob;
@@ -1327,6 +1509,7 @@ void OnPacket(const char* buf, int n, DWORD from) {
 DWORD WINAPI NetThread(LPVOID) {
     WSADATA wd;
     if (WSAStartup(MAKEWORD(2, 2), &wd) != 0) {
+        InterlockedExchange(&g_networkFailed, 1);
         Log("WSAStartup failed: no settings sync");
         return 0;
     }
@@ -1336,6 +1519,7 @@ DWORD WINAPI NetThread(LPVOID) {
     a.sin_port = htons((u_short)g_cfg.port);
     a.sin_addr.s_addr = INADDR_ANY;
     if (g_sock == INVALID_SOCKET || bind(g_sock, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
+        InterlockedExchange(&g_networkFailed, 1);
         Log("Can't open UDP port %d (error %d): no settings sync. Another program may use it; change Port "
             "(both players must use the same).",
             g_cfg.port, WSAGetLastError());
@@ -1373,7 +1557,7 @@ DWORD WINAPI NetThread(LPVOID) {
         ReleaseSRWLockShared(&g_peerLock);
         if (peers.empty()) continue;
 
-        if (host && g_cfg.share) {
+        if (host) {
             AcquireSRWLockShared(&g_offerLock);
             if (g_offerDigest != blobDigest) {
                 blob = g_offer;
@@ -1381,12 +1565,14 @@ DWORD WINAPI NetThread(LPVOID) {
             }
             ReleaseSRWLockShared(&g_offerLock);
         }
-        Hdr hello = MakeHdr(1, host, host ? (g_cfg.share ? blobDigest : 0) : LoadDigest(g_appliedDigest));
+        Hdr hello = MakeHdr(1, host, host ? blobDigest : LoadDigest(g_appliedDigest));
         if (!host && g_restartFlag) hello.pad = 1;
+        if ((host && InterlockedCompareExchange(&g_coopReady, 0, 0)) || (!host && hello.digest && !g_restartFlag)) hello.pad |= 2;
+        if (host && !g_cfg.share) hello.pad |= 4;
         for (auto& p : peers) {
             SendTo(p.ip, &hello, sizeof(hello));
             // Host: resend the settings to a guest that answered but hasn't got this digest yet.
-            if (host && g_cfg.share && blobDigest && !p.host && p.lastHello && now - p.lastHello < 5000 &&
+            if (host && blobDigest && !p.host && p.protocol == 2 && p.lastHello && now - p.lastHello < 5000 &&
                 p.ack != blobDigest && now - p.lastData >= 2000) {
                 SendBlob(p.ip, blob, blobDigest);
                 AcquireSRWLockExclusive(&g_peerLock);
@@ -1470,8 +1656,7 @@ void ScanLive() {
 
 bool SafeReload(ReloadFn fn, DWORD* code) {
     __try {
-        fn();
-        return true;
+        return fn() != 0;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         *code = GetExceptionCode();
         return false;
@@ -1508,13 +1693,17 @@ void LiveUpdate(DWORD now) {
         m.pending = 0;
         DWORD code = 0;
         if (SafeReload(m.reload, &code)) Log("%s: settings changed, reloaded", m.stem.c_str());
-        else Log("%s: ConvictionReload crashed (exception %08lX)", m.stem.c_str(), code);
+        else {
+            g_reloadFailed = true;
+            Log("%s: ConvictionReload failed (exception %08lX); restart required", m.stem.c_str(), code);
+            continue;
+        }
         // A server mod's synced values as it now runs them (what a session lock must keep).
         AcquireSRWLockExclusive(&g_modLock);
         if (Mod* s = FindMod(m.stem)) {
             RefreshIni(*s);
-            s->lastReload = Effective(*s);
-            s->reloaded = true;
+            if (s->overlayFailAt) g_reloadFailed = true;
+            else { s->lastReload = Effective(*s); s->reloaded = true; }
         }
         ReleaseSRWLockExclusive(&g_modLock);
     }
@@ -1545,6 +1734,11 @@ void WriteStatus(bool host, bool match, bool session) {
     std::string restart;
     for (auto& r : g_restartNeeded) restart += (restart.empty() ? "" : ",") + r;
     text += "HostSettings=" + pinned + "\r\nRestart=" + restart + "\r\n";
+    std::string restore;
+    for (const auto& mod : g_restoreRestart) restore += (restore.empty() ? "" : ",") + mod;
+    text += "RestoreRestart=" + restore + "\r\n";
+    text += "CompatReady=" + std::to_string(InterlockedCompareExchange(&g_coopReady, 0, 0)) +
+            "\r\nCompatibility=" + g_compatibility + "\r\n";
     if (text == g_lastStatus) return;
     if (WriteFileAtomic(std::string(g_syncDir) + "\\Status.txt", text)) g_lastStatus = text;
 }
@@ -1595,6 +1789,20 @@ void UpdateLock(bool host, bool session, bool match) {
         g_hostIp = 0;
         g_agreedDigest = 0;
         StoreDigest(g_appliedDigest, 0);
+        StoreDigest(g_seenHostDigest, 0);
+        InterlockedExchange(&g_coopReady, 0);
+        InterlockedExchange(&g_peerChanged, 0);
+        g_hostManifest.clear();
+        g_setupProblem.clear();
+        g_savedPins.clear();
+        SaveRestartPins(g_savedPins);
+        AcquireSRWLockExclusive(&g_peerLock);
+        for (auto& peer : g_peers) {
+            peer.inSession = false;
+            peer.firstGame = peer.lastGame = peer.lastHello = 0;
+            peer.ack = 0; peer.ready = false; peer.lastData = 0;
+        }
+        ReleaseSRWLockExclusive(&g_peerLock);
         g_restartNeeded.clear();
         g_restartFlag = false;
         g_lateWarned = false;
@@ -1604,20 +1812,104 @@ void UpdateLock(bool host, bool session, bool match) {
         ReleaseSRWLockExclusive(&g_stageLock);
         Log("Co-op session ended: back to your own settings");
         Recompose("session ended");
+        g_restoreRestart.clear();
+        AcquireSRWLockShared(&g_modLock);
+        for (auto& mod : g_mods) {
+            auto actual = Running(mod), own = Effective(mod);
+            bool differs = false;
+            for (const auto& item : own) {
+                auto at = actual.find(item.first);
+                if (RestartKey(mod, item.first) && (at == actual.end() || at->second.value != item.second.value)) differs = true;
+            }
+            if (differs) g_restoreRestart.push_back(mod.stem);
+        }
+        ReleaseSRWLockShared(&g_modLock);
     }
 }
 
 // Host: has every guest applied this offer? Guests that went silent (no HELLO and no game traffic
 // for PEER_TIMEOUT) no longer count.
 bool GuestsHave(Digest d, DWORD now) {
-    if (!g_cfg.share) return true;
-    bool ok = true;
+    bool ok = true, found = false;
     AcquireSRWLockShared(&g_peerLock);
     for (auto& p : g_peers)
-        if (!p.self && !p.host && p.lastHello && (now - p.lastHello < PEER_TIMEOUT || now - p.lastGame < PEER_TIMEOUT))
-            ok &= p.ack == d;
+        if (!p.self && (p.inSession || (p.lastGame && now - p.lastGame < PEER_TIMEOUT))) {
+            found = true;
+            ok &= !p.host && p.protocol == 2 && p.lastHello && now - p.lastHello < PEER_TIMEOUT &&
+                  p.build == (kUbi ? 0x55DC9376u : 0x4BF6EA5Eu) && p.image == (kUbi ? 0x1122000u : 0x1121000u) &&
+                  !p.restart && p.ready && p.ack == d;
+        }
     ReleaseSRWLockShared(&g_peerLock);
-    return ok;
+    return ok && found;
+}
+
+// Called on the game thread. The guest first acknowledges its running setup;
+// the host then acknowledges that every participant runs the offered setup.
+std::string CompatibilityProblem(bool host, bool session, DWORD now) {
+    if (!g_cfg.enabled) return "Enable LIVE SETTINGS & CO-OP SYNC on both PCs and restart.";
+    if (g_networkFailed) return "Cannot open the sync UDP port; check the port setting and restart.";
+    if (!g_localProblems.empty()) return JoinProblems(g_localProblems);
+    for (const auto& mod : g_mods)
+        if (!mod.iniReadable || mod.ini.duplicateKeys || !mod.ini.server)
+            return "Missing, invalid or duplicate INI entries: " + mod.stem + ". Reinstall it and restart.";
+    if (g_reloadFailed) return "A mod failed to reload; restart the game.";
+    if (LooseDigest() == "ERROR") return "Cannot read gameplay loose files; repair the loose-file pack and restart.";
+    if (!session) return "Waiting for a co-op session.";
+    if (g_peerChanged) return "The peer restarted or changed sync versions. Leave the session and reconnect.";
+    if (!g_setupProblem.empty() && !host) return g_setupProblem;
+    if (g_restartFlag && !host) return "Host settings need a game restart. Restart, then rejoin the host.";
+    Digest wanted = host ? g_offerDigest : LoadDigest(g_appliedDigest);
+    bool found = false;
+    std::string problem;
+    AcquireSRWLockShared(&g_peerLock);
+    for (auto& peer : g_peers) {
+        if (peer.self || (!peer.inSession && (!peer.lastGame || now - peer.lastGame >= PEER_TIMEOUT))) continue;
+        found = true;
+        if (!peer.lastHello || now - peer.lastHello >= PEER_TIMEOUT) {
+            problem = "No co-op sync reply. Install/enable LIVE SETTINGS & CO-OP SYNC on both PCs and allow its UDP port.";
+        } else if (peer.protocol != 2) {
+            problem = "Different sync protocol; update LIVE SETTINGS & CO-OP SYNC on both PCs.";
+        } else if (peer.build != (kUbi ? 0x55DC9376u : 0x4BF6EA5Eu) || peer.image != (kUbi ? 0x1122000u : 0x1121000u)) {
+            problem = "Different game build; use the same Conviction release on both PCs.";
+        } else if (peer.host == host) {
+            problem = "Waiting for the game to identify the host and guest.";
+        } else if (peer.restart) {
+            problem = "The guest must restart its game to apply the host's settings.";
+        } else if (!wanted || peer.ack != wanted || !peer.ready) {
+            problem = host ? "Waiting for the guest to apply your settings. Check its manager for missing mods or a restart."
+                           : "Waiting for the host to confirm matching settings.";
+        }
+        if (!problem.empty()) break;
+    }
+    ReleaseSRWLockShared(&g_peerLock);
+    if (!found) return "Waiting for the other player's co-op sync.";
+    if (!problem.empty()) return problem;
+    if (DigestOf(BuildBlob(false, true)) != wanted) return "Running mod settings differ; restart the game and rejoin.";
+    return "";
+}
+
+void ApplyStagedHost(const std::string& blob, DWORD from, Digest digest) {
+    StoreDigest(g_appliedDigest, 0);
+    g_hostIp = from;
+    g_hostManifest = blob;
+    auto issues = CheckCompatibility(blob);
+    bool manual = !g_cfg.useHost;
+    AcquireSRWLockShared(&g_peerLock);
+    for (const auto& peer : g_peers) if (peer.ip == from) manual |= peer.manual;
+    ReleaseSRWLockShared(&g_peerLock);
+    if (issues.empty()) {
+        if (!manual) ApplyHostBlob(blob, from);
+        if (g_restartFlag) issues.push_back("Host settings need a game restart. Restart, then rejoin the host.");
+        if (g_reloadFailed) issues.push_back("A mod failed to reload; restart the game.");
+        if (DigestOf(BuildBlob(false, true)) != digest)
+            issues.push_back(manual ? "Automatic inheritance is off. Match gameplay mods/settings manually, then restart."
+                                    : "Running settings still differ; restart the game before co-op.");
+    }
+    std::string problem = JoinProblems(issues);
+    if (problem != g_setupProblem && !problem.empty()) Log("Co-op blocked: %s", problem.c_str());
+    g_setupProblem = problem;
+    StoreDigest(g_seenHostDigest, digest);
+    if (issues.empty()) StoreDigest(g_appliedDigest, digest);
 }
 
 void GameThreadUpdate() {
@@ -1626,13 +1918,17 @@ void GameThreadUpdate() {
     g_lastCheck = now;
 
     bool host = IsHost();
-    bool session = Networked() || HavePeer();
+    bool session = Networked();
     bool sim = SimRunning();
-    bool match = sim && session;
+    bool match = sim && session && InterlockedCompareExchange(&g_coopReady, 0, 0);
     if (g_cfg.enabled) UpdateLock(host, session, match);  // before any live reload of this tick
     LiveUpdate(now);
-    WriteStatus(host, match, session);
-    if (!g_cfg.enabled) return;
+    if (!g_cfg.enabled) {
+        InterlockedExchange(&g_coopReady, 0);
+        g_compatibility = CompatibilityProblem(host, session, now);
+        WriteStatus(host, match, session);
+        return;
+    }
 
     // You host a session: your own settings apply; saved host settings are dropped from the next start.
     if (host && !g_wasHost) {
@@ -1651,9 +1947,9 @@ void GameThreadUpdate() {
     g_wasHost = host;
 
     // Host: the settings it offers, and moving to them once every guest has applied them.
-    if (host && now - g_lastOffer >= 1000) {
+    if (host && !g_matchSeen && now - g_lastOffer >= 1000) {
         g_lastOffer = now;
-        std::string b = BuildBlob(true);
+        std::string b = BuildBlob(g_cfg.share, !g_cfg.share);
         Digest d = DigestOf(b);
         AcquireSRWLockExclusive(&g_offerLock);
         bool changed = d != g_offerDigest;
@@ -1684,17 +1980,18 @@ void GameThreadUpdate() {
     Digest d = 0;
     AcquireSRWLockExclusive(&g_stageLock);
     if (g_stagedDigest && g_stagedDigest != LoadDigest(g_appliedDigest)) {
-        if (!g_frozen || host) {
-            g_staged.clear();  // not in a session (any more), or we host: stale
+        if (host) {
+            g_staged.clear();
             g_stagedDigest = 0;
         } else if (g_matchSeen) {
+            InterlockedExchange(&g_peerChanged, 1);
+            InterlockedExchange(&g_coopReady, 0);
             if (!g_lateWarned) {
-                Log("The host's settings arrived after the first match started: they can't apply until you leave "
-                    "this session. Until then co-op WILL go out of sync");
+                Log("Host settings changed during a match; leave the session before applying them");
                 MessageBeep(MB_ICONWARNING);
                 g_lateWarned = true;
             }
-        } else {
+        } else if (g_frozen) {
             blob.swap(g_staged);
             from = g_stagedFrom;
             d = g_stagedDigest;
@@ -1703,9 +2000,17 @@ void GameThreadUpdate() {
     }
     ReleaseSRWLockExclusive(&g_stageLock);
     if (!blob.empty()) {
-        ApplyHostBlob(blob, from);
-        StoreDigest(g_appliedDigest, d);
+        ApplyStagedHost(blob, from, d);
     }
+    // Once a match starts the negotiated settings stay locked. A lost sync
+    // HELLO alone must not interrupt otherwise healthy gameplay.
+    if (!g_matchSeen) {
+        g_compatibility = CompatibilityProblem(host, session, now);
+        InterlockedExchange(&g_coopReady, g_compatibility.empty() ? 1 : 0);
+    }
+    if (g_matchSeen && g_peerChanged) g_compatibility = "The peer restarted or changed sync versions. Leave the session and reconnect.";
+    if (InterlockedCompareExchange(&g_coopReady, 0, 0)) g_compatibility = "Compatible; host settings confirmed.";
+    WriteStatus(host, match, session);
 }
 
 void __fastcall Hook_Tick(BYTE* eng, void* edx, float dt) {
@@ -1758,13 +2063,20 @@ void ScanMods() {
         m.asiName = name;
         m.iniPath = std::string(g_dir) + "\\" + stem + ".ini";
         RefreshIni(m);
-        if (!m.ini.server) continue;
+        int known = KnownServer(stem);
+        if (known == 0) continue;
+        if (known == 1 && (!m.ini.server || m.ini.entries.empty())) {
+            g_localProblems.push_back("Missing or invalid INI: " + stem + ". Reinstall the mod and restart.");
+        }
+        if (known != 1 && !m.ini.server) continue;
+        if (known != 1 && std::none_of(m.ini.entries.begin(), m.ini.entries.end(), [](const Entry& entry) { return entry.synced; })) continue;
         m.iniLower = FullLower(m.iniPath.c_str());
         m.overlay = std::string(g_syncDir) + "\\" + stem + ".ini";
         std::string bytes;
         BYTE h[32] = {};
-        if (ReadFile((std::string(g_dir) + "\\" + name).c_str(), bytes)) Sha256(bytes.data(), bytes.size(), h);
-        m.asiHash = Hex(h, 8);
+        if (!ReadFile((std::string(g_dir) + "\\" + name).c_str(), bytes) || !Sha256(bytes.data(), bytes.size(), h))
+            g_localProblems.push_back("Unreadable mod: " + stem + ". Reinstall it and restart.");
+        m.asiHash = Hex(h, 32);
         g_mods.push_back(m);
     } while (FindNextFileA(f, &fd));
     FindClose(f);
@@ -1788,6 +2100,8 @@ DWORD WINAPI LateInit(LPVOID) {
     AcquireSRWLockExclusive(&g_modLock);
     for (auto& m : g_mods) {
         HMODULE h = GetModuleHandleA(m.asiName.c_str());
+        if (!h && ActiveSettings(m, Running(m)))
+            g_localProblems.push_back("Mod failed to load: " + m.stem + ". Reinstall it and restart.");
         m.hasReload = h && GetProcAddress(h, "ConvictionReload");
         (m.hasReload ? reload : restart) += (m.hasReload ? (reload.empty() ? "" : ", ") : (restart.empty() ? "" : ", ")) + m.stem;
     }
@@ -1852,6 +2166,7 @@ bool Install() {
 }  // namespace
 
 #ifndef SYNC_TEST
+extern "C" __declspec(dllexport) int __cdecl ConvictionSyncProtocol2() { return 2; }
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
     if (reason != DLL_PROCESS_ATTACH) return TRUE;
     DisableThreadLibraryCalls(module);

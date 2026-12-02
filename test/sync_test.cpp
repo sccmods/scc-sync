@@ -23,6 +23,15 @@ static void Context(const char* dir) {
     g_frozen = false;
     g_matchSeen = false;
     g_restartNeeded.clear();
+    g_localProblems.clear();
+    g_setupProblem.clear();
+    g_reloadFailed = false;
+    InterlockedExchange(&g_peerChanged, 0);
+    g_restartFlag = false;
+    g_peers.clear();
+    StoreDigest(g_appliedDigest, 0);
+    StoreDigest(g_seenHostDigest, 0);
+    InterlockedExchange(&g_coopReady, 0);
     strcpy_s(g_dir, dir);
     snprintf(g_syncDir, sizeof(g_syncDir), "%s\\.sync", dir);
     CreateDirectoryA(g_syncDir, nullptr);
@@ -74,6 +83,92 @@ static void SetLine(const char* dir, const char* mod, const char* from, const ch
     WriteFileAtomic(path, t);
 }
 
+static int __cdecl FailedReload() { return 0; }
+static int __cdecl GoodReload() { return 1; }
+
+static void CompatibilityTests(const char* hostDir, const char* guestDir) {
+    Context(hostDir);
+    const auto manifest = BuildBlob(false, true);
+    CHECK(ValidManifest(manifest), "full SHA-256 manifest valid");
+    CHECK(CheckCompatibility(manifest).empty(), "identical mod inventory/settings compatible");
+    const auto list = ParseBlob(manifest);
+    CHECK(!list.empty(), "compatibility fixture has active gameplay mods");
+    if (list.empty()) return;
+    const std::string tag = "M\t" + list.front().stem + "\t";
+    auto tampered = manifest;
+    size_t hashAt = tampered.find(tag) + tag.size();
+    tampered[hashAt] = tampered[hashAt] == '0' ? '1' : '0';
+    CHECK(JoinProblems(CheckCompatibility(tampered)).find("Different mod version") != std::string::npos,
+          "different ASI rejected");
+    auto saved = g_mods;
+    g_mods.erase(std::remove_if(g_mods.begin(), g_mods.end(), [&](const Mod& m) { return m.stem == list.front().stem; }), g_mods.end());
+    CHECK(JoinProblems(CheckCompatibility(manifest)).find("Missing mod") != std::string::npos, "missing mod rejected");
+    ApplyStagedHost(manifest, 1, DigestOf(manifest));
+    CHECK(!LoadDigest(g_appliedDigest), "partial inventory never acknowledged");
+    g_mods = saved; g_setupProblem.clear();
+    auto less = manifest;
+    size_t begin = less.find(tag), end = less.find("M\t", begin + tag.size());
+    less.erase(begin, end == std::string::npos ? end : end - begin);
+    CHECK(JoinProblems(CheckCompatibility(less)).find("Extra gameplay mod") != std::string::npos, "extra active mod rejected");
+    CHECK(!ValidManifest(manifest + "M\t../outside\t" + std::string(64, 'a') + "\n"), "path injection rejected");
+    size_t key = manifest.find("K\t"), newline = manifest.find('\n', key);
+    auto duplicate = manifest;
+    duplicate.insert(newline + 1, manifest.substr(key, newline - key + 1));
+    CHECK(!ValidManifest(duplicate), "duplicate settings rejected");
+    CHECK(!ValidManifest("L\t-\nM\tTest\tshort-hash\n"), "truncated hashes rejected");
+    CHECK(!ValidManifest("L\t-\nK\tA\tB\tbad\rvalue\n"), "control characters rejected");
+    CHECK(JoinProblems(CheckCompatibility("L\t" + std::string(64, '0') + manifest.substr(manifest.find('\n')))).find("loose files differ") != std::string::npos,
+          "gameplay loose-file mismatch rejected");
+    DWORD code = 0;
+    CHECK(!SafeReload(FailedReload, &code) && SafeReload(GoodReload, &code), "reload return value respected");
+    const DWORD now = GetTickCount();
+    Peer peer; peer.ip = 0x0200000A; peer.lastGame = peer.lastHello = now; peer.inSession = true;
+    peer.protocol = 2; peer.ready = true; peer.host = false;
+    Hdr header = MakeHdr(1, false, DigestOf(manifest));
+    peer.build = header.build; peer.image = header.image; peer.ack = header.digest;
+    g_offerDigest = header.digest; g_peers = {peer};
+    CHECK(CompatibilityProblem(true, true, now).empty(), "host ready only for matching guest");
+    g_peers[0].restart = true;
+    CHECK(CompatibilityProblem(true, true, now).find("restart") != std::string::npos, "guest restart blocks readiness");
+    g_peers[0].restart = false; g_peers[0].ack ^= 1;
+    CHECK(!CompatibilityProblem(true, true, now).empty(), "wrong acknowledgement blocks readiness");
+    g_peers[0].ack = header.digest; g_peers[0].protocol = 1;
+    CHECK(CompatibilityProblem(true, true, now).find("protocol") != std::string::npos, "old sync rejected");
+    g_peers[0].protocol = 2; g_peers[0].build ^= 1;
+    CHECK(CompatibilityProblem(true, true, now).find("game build") != std::string::npos, "different game build rejected");
+    g_peers[0].lastHello = 0;
+    CHECK(CompatibilityProblem(true, true, now).find("No co-op sync reply") != std::string::npos, "missing Sync / blocked UDP diagnosed");
+    sockaddr_in address{}; address.sin_family = AF_INET; address.sin_port = htons((u_short)g_cfg.gamePorts.front()); address.sin_addr.s_addr = peer.ip;
+    auto to = reinterpret_cast<sockaddr*>(&address);
+    CHECK(AllowGameTrafficForSession(to, sizeof(address), false), "discovery remains available");
+    CHECK(!AllowGameTrafficForSession(to, sizeof(address), true), "unverified gameplay blocked");
+    InterlockedExchange(&g_coopReady, 1);
+    CHECK(AllowGameTrafficForSession(to, sizeof(address), true), "verified gameplay allowed");
+    InterlockedExchange(&g_coopReady, 0);
+    address.sin_port = htons(9113);
+    CHECK(AllowGameTrafficForSession(to, sizeof(address), true), "sync/control traffic remains available");
+    Context(guestDir);
+    g_cfg.useHost = false;
+    const auto own = BuildBlob(false, true);
+    ApplyStagedHost(own, peer.ip, DigestOf(own));
+    CHECK(LoadDigest(g_appliedDigest) == DigestOf(own), "manual mode acknowledges already matching settings");
+    g_cfg.useHost = true;
+    SetLine(guestDir, "ConvictionSyncTest", "Loudness=100", "Loudness=54");
+    Context(guestDir);
+    for (auto& mod : g_mods) mod.hasReload = true;
+    ApplyStagedHost(manifest, peer.ip, DigestOf(manifest));
+    CHECK(LoadDigest(g_appliedDigest) == DigestOf(manifest), "live host settings acknowledged only after application");
+    CHECK(DigestOf(BuildBlob(false, true)) == DigestOf(manifest), "actual running setup matches acknowledged digest");
+    SetLine(guestDir, "ConvictionSyncTest", "Loudness=54", "Loudness=100");
+    SetLine(guestDir, "ConvictionSyncTest", "VisionRange=115", "VisionRange=40");
+    Context(guestDir);
+    for (auto& mod : g_mods) mod.hasReload = true;
+    ApplyStagedHost(manifest, peer.ip, DigestOf(manifest));
+    CHECK(g_restartFlag && !LoadDigest(g_appliedDigest), "restart-only mismatch never acknowledged as running");
+    SetLine(guestDir, "ConvictionSyncTest", "VisionRange=40", "VisionRange=115");
+    Context(hostDir);
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         printf("usage: sync_test <host dir> <guest dir>\n");
@@ -85,6 +180,7 @@ int main(int argc, char** argv) {
     g_log = stdout;
     WriteTestMod(hostDir);
     WriteTestMod(guestDir);
+    CompatibilityTests(hostDir, guestDir);
 
     // Guest's own changes: synced keys differ, local keys differ, one synced key deleted.
     SetLine(guestDir, "ConvictionSyncTest", "Loudness=100", "Loudness=55");

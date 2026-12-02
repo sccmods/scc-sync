@@ -51,6 +51,7 @@
 #include <vector>
 
 #include "scc.h"
+#include "SessionState.h"
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "bcrypt.lib")
@@ -74,6 +75,7 @@ constexpr DWORD SLOT_Tick = 0x5C;               // void __thiscall(engine, float
 const DWORD FN_Tick = scc::VA(0x0079F0D9, 0x0079F601);
 const DWORD IAT_sendto = scc::VA(0x00F29ADC, 0x00F29AC0);
 const DWORD IAT_WSASendTo = scc::VA(0x00F29AAC, 0x00F29AAC);
+DWORD g_sessionFlag = 0;  // native lobby/session, including the blocking level load
 
 struct Sig {
     DWORD va;
@@ -842,6 +844,7 @@ SendToFn g_realSendTo = nullptr;
 WSASendToFn g_realWSASendTo = nullptr;
 
 bool Networked();
+bool InSession();
 bool AllowGameTrafficForSession(const sockaddr* to, int len, bool networked) {
     // Live settings keep the hooks installed even when co-op sync is disabled.
     // That mode has no negotiation thread and can never set g_coopReady.
@@ -885,7 +888,7 @@ void NotePeer(const sockaddr* to, int len) {
         for (auto& q : g_peers)
             if (q.ip == ip) p = &q;
     }
-    if (p) { p->lastGame = now; if (!p->firstGame) p->firstGame = now; if (Networked()) p->inSession = true; }
+    if (p) { p->lastGame = now; if (!p->firstGame) p->firstGame = now; if (InSession()) p->inSession = true; }
     ReleaseSRWLockExclusive(&g_peerLock);
 }
 
@@ -926,6 +929,13 @@ bool IsHost() {
 bool Networked() {
     __try {
         return *reinterpret_cast<volatile DWORD*>(VA_Networked) != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+bool InSession() {
+    __try {
+        return g_sessionFlag && *reinterpret_cast<volatile DWORD*>(g_sessionFlag) != 0;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -1403,6 +1413,7 @@ void SendBlob(DWORD ip, const std::string& blob, Digest d) {
 }
 
 void OnPacket(const char* buf, int n, DWORD from) {
+    if (!InSession()) return;
     if (n >= 5 && !memcmp(buf, "CSYN", 4) && (BYTE)buf[4] != 2) {
         AcquireSRWLockExclusive(&g_peerLock);
         for (auto& peer : g_peers) if (peer.ip == from && !peer.self) {
@@ -1551,7 +1562,7 @@ DWORD WINAPI NetThread(LPVOID) {
             Log(host ? "You are the session host" : "You are no longer the session host");
         }
         // Peers with game traffic, and in a networked session also peers only heard on our port (a quiet lobby).
-        bool net = Networked();
+        bool net = InSession();
         std::vector<Peer> peers;
         AcquireSRWLockShared(&g_peerLock);
         for (auto& p : g_peers)
@@ -1921,7 +1932,9 @@ void GameThreadUpdate() {
     g_lastCheck = now;
 
     bool host = IsHost();
-    bool session = Networked();
+    // Networked becomes true inside LoadMap, while the game thread waits for
+    // peer traffic. Negotiate on the native lobby flag before entering that wait.
+    bool session = InSession();
     bool sim = SimRunning();
     bool match = sim && session && InterlockedCompareExchange(&g_coopReady, 0, 0);
     if (g_cfg.enabled) UpdateLock(host, session, match);  // before any live reload of this tick
@@ -2129,6 +2142,12 @@ bool Install() {
             Log("Signature mismatch at %08lX (%s)", s.va, s.what);
             return false;
         }
+    g_sessionFlag = sync_session::FromImage(reinterpret_cast<BYTE*>(GetModuleHandleA(nullptr)), VA_IsHost);
+    if (!g_sessionFlag) {
+        Log("Native co-op session writers differ; no settings sync");
+        return false;
+    }
+    Log("Native co-op session flag: %08lX", g_sessionFlag);
     const DWORD* vt = reinterpret_cast<const DWORD*>(VT_GameEngine);
     DWORD tick = vt[SLOT_Tick / 4];
     if (tick != FN_Tick) {

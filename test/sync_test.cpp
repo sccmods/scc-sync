@@ -86,6 +86,61 @@ static void SetLine(const char* dir, const char* mod, const char* from, const ch
 static int __cdecl FailedReload() { return 0; }
 static int __cdecl GoodReload() { return 1; }
 
+static void SessionTests(const char* dir) {
+    BYTE code[160] = {};
+    const BYTE create[] = {0xC6,0x05,0,0,0,0,0,0x89,0x1D,0,0,0,0,0x88,0x1D,0,0,0,0,0xE8,0,0,0,0,0x57,0xE8};
+    const BYTE join[] = {0x55,0x8B,0xEC,0x8A,0x4D,0x08,0x33,0xC0,0x40,0x83,0xEC,0x14,0x50,0xA3,0,0,0,0,0x88,0x0D,0,0,0,0};
+    memcpy(code, create, sizeof(create));
+    memcpy(code + 64, join, sizeof(join));
+    auto put = [&](int at, DWORD value) { memcpy(code + at, &value, 4); };
+    const DWORD host = 0x142EBE6, flag = 0x142EC18;
+    put(2, host - 1); put(9, flag); put(15, host); put(78, flag); put(84, host - 1);
+    auto find = [&] { return sync_session::FindFlag(code, sizeof(code), host, 0x400000, 0x1122000); };
+    CHECK(find() == flag, "native create and join agree on the lobby flag");
+    put(78, flag + 4);
+    CHECK(!find(), "disagreeing native writers are refused");
+    put(78, flag);
+    memcpy(code + 112, code, sizeof(create));
+    CHECK(!find(), "ambiguous native session writer is refused");
+    memset(code + 112, 0, sizeof(create));
+    put(9, 0x2000000); put(78, 0x2000000);
+    CHECK(!find(), "native session flag outside the game image is refused");
+
+    Context(dir);
+    DWORD nativeSession = 1;
+    DWORD oldFlag = g_sessionFlag;
+    g_sessionFlag = reinterpret_cast<DWORD>(&nativeSession);
+    g_lastCheck = 0;
+    GameThreadUpdate();
+    CHECK(InSession() && g_frozen, "settings lock starts in the joined lobby before a networked level");
+    std::string status;
+    ReadFile((std::string(g_syncDir) + "\\Status.txt").c_str(), status);
+    CHECK(status.find("Role=guest") != std::string::npos && status.find("Locked=1") != std::string::npos,
+          "manager sees the guest and settings lock in the lobby");
+    const auto manifest = BuildBlob(false, true);
+    const auto digest = DigestOf(manifest);
+    ApplyStagedHost(manifest, 0x0200000A, digest);
+    Peer peer; peer.ip = 0x0200000A; peer.host = peer.ready = peer.inSession = true;
+    peer.lastGame = peer.lastHello = GetTickCount(); peer.protocol = 2; peer.ack = digest;
+    Hdr hello = MakeHdr(1, true, digest);
+    peer.build = hello.build; peer.image = hello.image;
+    g_peers = {peer};
+    g_lastCheck = 0;
+    GameThreadUpdate();
+    sockaddr_in to{}; to.sin_family = AF_INET; to.sin_addr.s_addr = peer.ip;
+    to.sin_port = htons((u_short)g_cfg.gamePorts.front());
+    CHECK(g_coopReady && AllowGameTrafficForSession(reinterpret_cast<sockaddr*>(&to), sizeof(to), true),
+          "lobby negotiation opens the barrier before the game's blocking level load");
+    nativeSession = 0;
+    g_lastCheck = 0;
+    GameThreadUpdate();
+    CHECK(!InSession() && !g_frozen && !g_coopReady, "leaving clears the settings lock and readiness");
+    OnPacket(reinterpret_cast<const char*>(&hello), sizeof(hello), peer.ip);
+    CHECK(!g_peers.front().lastHello, "late sync packets after leaving do not revive the old session");
+    g_sessionFlag = oldFlag;
+    Context(dir);
+}
+
 static void CompatibilityTests(const char* hostDir, const char* guestDir) {
     Context(hostDir);
     const auto manifest = BuildBlob(false, true);
@@ -187,6 +242,7 @@ int main(int argc, char** argv) {
     g_log = stdout;
     WriteTestMod(hostDir);
     WriteTestMod(guestDir);
+    SessionTests(guestDir);
     CompatibilityTests(hostDir, guestDir);
 
     // Guest's own changes: synced keys differ, local keys differ, one synced key deleted.

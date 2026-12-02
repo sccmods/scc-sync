@@ -843,6 +843,9 @@ WSASendToFn g_realWSASendTo = nullptr;
 
 bool Networked();
 bool AllowGameTrafficForSession(const sockaddr* to, int len, bool networked) {
+    // Live settings keep the hooks installed even when co-op sync is disabled.
+    // That mode has no negotiation thread and can never set g_coopReady.
+    if (!g_cfg.enabled) return true;
     if (!to || len < (int)sizeof(sockaddr_in) || to->sa_family != AF_INET) return true;
     const auto* address = reinterpret_cast<const sockaddr_in*>(to);
     int port = ntohs(address->sin_port);

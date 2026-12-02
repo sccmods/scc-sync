@@ -145,6 +145,13 @@ static void CompatibilityTests(const char* hostDir, const char* guestDir) {
     InterlockedExchange(&g_coopReady, 1);
     CHECK(AllowGameTrafficForSession(to, sizeof(address), true), "verified gameplay allowed");
     InterlockedExchange(&g_coopReady, 0);
+    g_cfg.enabled = false;
+    g_cfg.live = true;
+    CHECK(AllowGameTrafficForSession(to, sizeof(address), true), "live-only mode does not require a co-op acknowledgement");
+    g_cfg.live = false;
+    CHECK(AllowGameTrafficForSession(to, sizeof(address), true), "disabled sync leaves networked gameplay available");
+    g_cfg.enabled = g_cfg.live = true;
+    CHECK(!AllowGameTrafficForSession(to, sizeof(address), true), "enabled sync still blocks unverified gameplay");
     address.sin_port = htons(9113);
     CHECK(AllowGameTrafficForSession(to, sizeof(address), true), "sync/control traffic remains available");
     Context(guestDir);

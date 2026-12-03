@@ -80,7 +80,20 @@ static void SetLine(const char* dir, const char* mod, const char* from, const ch
     size_t p = t.find(from);
     CHECK(p != std::string::npos, "%s: '%s' not found", mod, from);
     if (p != std::string::npos) t.replace(p, strlen(from), to);
-    WriteFileAtomic(path, t);
+    CHECK(WriteFileAtomic(path, t), "%s: edit fixture", mod);
+    // Same-size edits can share the runner's clock tick. Make every fixture edit
+    // have a distinct stamp so cache invalidation never depends on elapsed time.
+    static ULONGLONG nextStamp = 133444736000000000ULL;
+    nextStamp += 10000000ULL;
+    FILETIME modified = {static_cast<DWORD>(nextStamp), static_cast<DWORD>(nextStamp >> 32)};
+    HANDLE file = CreateFileA(path, FILE_WRITE_ATTRIBUTES,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(file != INVALID_HANDLE_VALUE, "%s: open fixture timestamp", mod);
+    if (file != INVALID_HANDLE_VALUE) {
+        CHECK(SetFileTime(file, nullptr, nullptr, &modified), "%s: set fixture timestamp", mod);
+        CloseHandle(file);
+    }
 }
 
 static int __cdecl FailedReload() { return 0; }

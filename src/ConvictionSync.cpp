@@ -82,7 +82,7 @@ struct Sig {
     const char* hex;
     const char* what;
 };
-const bool kUbi = scc::GameBuild() == scc::BUILD_UBI2015;
+const bool kUbi = scc::UbiLayout();
 const Sig kSigs[] = {
     {VA_IsHostFn, kUbi ? "0F B6 05 E6 EB 42 01 C3" : "0F B6 05 26 DB 42 01 C3", "IsHost"},
     {VA_SyncSimFn, kUbi ? "A1 60 EC 42 01 85 C0 74 0C 33 C9 83 78 7C 03" : "A1 A0 DB 42 01 85 C0 74 0C 33 C9 83 78 7C 03",
@@ -1396,8 +1396,8 @@ Hdr MakeHdr(BYTE type, bool host, Digest d) {
     h.host = host ? 1 : 0;
     h.nonce = g_nonce;
     h.digest = d;
-    h.build = kUbi ? 0x55DC9376 : 0x4BF6EA5E;
-    h.image = kUbi ? 0x1122000 : 0x1121000;
+    h.build = scc::GameBuildStamp();
+    h.image = scc::GameBuildImage();
     return h;
 }
 
@@ -1483,7 +1483,7 @@ void OnPacket(const char* buf, int n, DWORD from) {
         }
     }
     bool dataPeer = known && p->host && p->nonce == h.nonce && p->protocol == 2 &&
-                    p->build == (kUbi ? 0x55DC9376u : 0x4BF6EA5Eu) && p->image == (kUbi ? 0x1122000u : 0x1121000u);
+                    p->build == (scc::GameBuildStamp()) && p->image == (scc::GameBuildImage());
     ReleaseSRWLockExclusive(&g_peerLock);
     if (!known || h.type != 2 || !h.host || n < (int)sizeof(DataHdr)) return;
     if (IsHost() || !dataPeer) return;
@@ -1861,7 +1861,7 @@ bool GuestsHave(Digest d, DWORD now) {
     for (auto& p : g_peers)
         if (ActivePeer(p, now)) {
             ok &= !p.host && p.protocol == 2 && p.lobbySync && p.lastHello && now - p.lastHello < PEER_TIMEOUT &&
-                  p.build == (kUbi ? 0x55DC9376u : 0x4BF6EA5Eu) && p.image == (kUbi ? 0x1122000u : 0x1121000u) &&
+                  p.build == (scc::GameBuildStamp()) && p.image == (scc::GameBuildImage()) &&
                   !p.restart && p.ready && p.ack == d;
         }
     ReleaseSRWLockShared(&g_peerLock);
@@ -1894,7 +1894,7 @@ std::string CompatibilityProblem(bool host, bool session, DWORD now) {
             problem = "No co-op sync reply. Install/enable LIVE SETTINGS & CO-OP SYNC on both PCs and allow its UDP port.";
         } else if (peer.protocol != 2 || !peer.lobbySync) {
             problem = "Different sync protocol; update LIVE SETTINGS & CO-OP SYNC on both PCs.";
-        } else if (peer.build != (kUbi ? 0x55DC9376u : 0x4BF6EA5Eu) || peer.image != (kUbi ? 0x1122000u : 0x1121000u)) {
+        } else if (peer.build != (scc::GameBuildStamp()) || peer.image != (scc::GameBuildImage())) {
             problem = "Different game build; use the same Conviction release on both PCs.";
         } else if (peer.host == host) {
             problem = "Waiting for the game to identify the host and guest.";
@@ -2059,6 +2059,7 @@ void __fastcall Hook_Tick(BYTE* eng, void* edx, float dt) {
 // Install
 // ---------------------------------------------------------------------------------------------
 bool CheckBytes(DWORD va, const char* hex) {
+    hex = scc::SteamPattern(va, hex);
     auto p = reinterpret_cast<const BYTE*>(va);
     __try {
         for (const char* h = hex; *h;) {

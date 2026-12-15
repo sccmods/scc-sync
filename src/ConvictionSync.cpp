@@ -820,6 +820,109 @@ bool HotPatch(const char* name, void* hook, void** real) {
     return true;
 }
 
+// Wine 9 and Proton Experimental x86 use GCC function entries rather than the
+// Windows hot-patch slot. Only these complete, position-independent instructions
+// may be replayed. Reject unknown layouts and previously redirected entries.
+size_t WineEntrySize(const BYTE* entry) {
+    static const BYTE frame[] = {0x55, 0x89, 0xe5, 0x57, 0x56};              // push ebp; mov ebp,esp; push edi; push esi
+    static const BYTE teb[] = {0x55, 0x64, 0xa1, 0x18, 0x00, 0x00, 0x00};  // push ebp; mov eax,fs:[18h]
+    if (!memcmp(entry, frame, sizeof(frame))) return sizeof(frame);
+    if (!memcmp(entry, teb, sizeof(teb))) return sizeof(teb);
+    return 0;
+}
+
+struct ProfileHook {
+    const char* name;
+    void* hook;
+    void** original;
+    BYTE* entry = nullptr;
+    DWORD protection = 0;
+    LONG64 before = 0, after = 0;
+    size_t length = 0;
+};
+
+void WriteJump(BYTE* out, const BYTE* site, const void* target) {
+    DWORD distance = reinterpret_cast<DWORD>(target) - reinterpret_cast<DWORD>(site) - 5;
+    out[0] = 0xE9;
+    memcpy(out + 1, &distance, sizeof(distance));
+}
+
+bool InstallProfileHooks() {
+    ProfileHook hooks[] = {
+        {"GetPrivateProfileStringA", reinterpret_cast<void*>(&Hook_Str), reinterpret_cast<void**>(&g_realStr)},
+        {"GetPrivateProfileIntA", reinterpret_cast<void*>(&Hook_Int), reinterpret_cast<void**>(&g_realInt)},
+        {"GetPrivateProfileSectionA", reinterpret_cast<void*>(&Hook_Sec), reinterpret_cast<void**>(&g_realSec)},
+        {"GetPrivateProfileSectionNamesA", reinterpret_cast<void*>(&Hook_Names), reinterpret_cast<void**>(&g_realNames)},
+    };
+    if (!GetProcAddress(GetModuleHandleA("ntdll.dll"), "wine_get_version")) {
+        for (auto& h : hooks)
+            if (!HotPatch(h.name, h.hook, h.original)) return false;
+        return true;
+    }
+
+    // Prepare the entire group before publishing any hook. The original entry
+    // points must stay callable for the lifetime of the plugin.
+    for (auto& h : hooks) {
+        h.entry = reinterpret_cast<BYTE*>(GetProcAddress(GetModuleHandleA("kernel32.dll"), h.name));
+        if (h.entry && !(reinterpret_cast<uintptr_t>(h.entry) & 7)) {
+            memcpy(&h.before, h.entry, sizeof(h.before));
+            h.length = WineEntrySize(reinterpret_cast<const BYTE*>(&h.before));
+        }
+        if (!h.length) {
+            Log("Unsupported Wine profile entry: %s", h.name);
+            return false;
+        }
+        h.after = h.before;
+        WriteJump(reinterpret_cast<BYTE*>(&h.after), h.entry, h.hook);
+    }
+    constexpr size_t stride = 16;
+    constexpr size_t size = stride * _countof(hooks);
+    auto code = static_cast<BYTE*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (!code) return false;
+    for (size_t i = 0; i < _countof(hooks); ++i) {
+        auto& h = hooks[i];
+        BYTE* original = code + stride * i;
+        const size_t n = h.length;
+        memcpy(original, &h.before, n);
+        WriteJump(original + n, original + n, h.entry + n);
+    }
+    DWORD ignored;
+    if (!VirtualProtect(code, size, PAGE_EXECUTE_READ, &ignored) ||
+        !FlushInstructionCache(GetCurrentProcess(), code, size)) {
+        VirtualFree(code, 0, MEM_RELEASE);
+        return false;
+    }
+    size_t writable = 0, installed = 0;
+    for (auto& h : hooks) {
+        if (!VirtualProtect(h.entry, sizeof(h.before), PAGE_EXECUTE_READWRITE, &h.protection)) break;
+        ++writable;
+    }
+    if (writable == _countof(hooks)) {
+        for (auto& h : hooks) {
+            *h.original = code + stride * installed;
+            if (InterlockedCompareExchange64(reinterpret_cast<LONG64*>(h.entry), h.after, h.before) != h.before)
+                break;
+            ++installed;
+        }
+    }
+    const bool success = installed == _countof(hooks);
+    if (!success) {
+        if (!installed) VirtualFree(code, 0, MEM_RELEASE);
+        while (installed) {
+            auto& h = hooks[--installed];
+            InterlockedCompareExchange64(reinterpret_cast<LONG64*>(h.entry), h.before, h.after);
+        }
+    }
+    // Several functions may occupy the same page. Restore in reverse order.
+    while (writable) {
+        auto& h = hooks[--writable];
+        FlushInstructionCache(GetCurrentProcess(), h.entry, sizeof(h.before));
+        VirtualProtect(h.entry, sizeof(h.before), h.protection, &ignored);
+    }
+    if (success) Log("Wine profile redirects installed");
+    return success;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Peers: the game's own unicast UDP traffic on its game ports
 // ---------------------------------------------------------------------------------------------
@@ -950,6 +1053,7 @@ bool PatchIat(DWORD slot, void* hook, void** real) {
 // Game state
 // ---------------------------------------------------------------------------------------------
 bool IsHost() {
+    if (!VA_IsHost) return false;
     __try {
         return *reinterpret_cast<volatile BYTE*>(VA_IsHost) != 0;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -957,6 +1061,7 @@ bool IsHost() {
     }
 }
 bool Networked() {
+    if (!VA_Networked) return false;
     __try {
         return *reinterpret_cast<volatile DWORD*>(VA_Networked) != 0;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -973,6 +1078,7 @@ bool InSession() {
     }
 }
 bool SimRunning() {
+    if (!VA_SyncSim) return false;
     __try {
         DWORD s = *reinterpret_cast<volatile DWORD*>(VA_SyncSim);
         return s && *reinterpret_cast<volatile DWORD*>(s + 0x7C) == 3;
@@ -2235,11 +2341,7 @@ bool Install() {
     }
     g_origTick = reinterpret_cast<TickFn>(tick);
 
-    bool ok = HotPatch("GetPrivateProfileStringA", reinterpret_cast<void*>(&Hook_Str), reinterpret_cast<void**>(&g_realStr));
-    ok = ok && HotPatch("GetPrivateProfileIntA", reinterpret_cast<void*>(&Hook_Int), reinterpret_cast<void**>(&g_realInt));
-    ok = ok && HotPatch("GetPrivateProfileSectionA", reinterpret_cast<void*>(&Hook_Sec), reinterpret_cast<void**>(&g_realSec));
-    ok = ok && HotPatch("GetPrivateProfileSectionNamesA", reinterpret_cast<void*>(&Hook_Names),
-                        reinterpret_cast<void**>(&g_realNames));
+    bool ok = InstallProfileHooks();
     if (!ok) {
         Log("Can't redirect the mods' INI reads: no settings sync");
         return false;

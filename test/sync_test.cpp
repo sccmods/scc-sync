@@ -320,11 +320,17 @@ int main(int argc, char** argv) {
     std::string guestBefore = BuildBlob(false);
     CHECK(DigestOf(guestBefore) != hostD, "guest should differ before applying");
 
-    bool ok = HotPatch("GetPrivateProfileStringA", reinterpret_cast<void*>(&Hook_Str), reinterpret_cast<void**>(&g_realStr));
-    ok = ok && HotPatch("GetPrivateProfileIntA", reinterpret_cast<void*>(&Hook_Int), reinterpret_cast<void**>(&g_realInt));
-    ok = ok && HotPatch("GetPrivateProfileSectionA", reinterpret_cast<void*>(&Hook_Sec), reinterpret_cast<void**>(&g_realSec));
-    ok = ok && HotPatch("GetPrivateProfileSectionNamesA", reinterpret_cast<void*>(&Hook_Names), reinterpret_cast<void**>(&g_realNames));
-    CHECK(ok, "hot patch");
+    const BYTE frame[] = {0x55, 0x89, 0xe5, 0x57, 0x56, 0x53, 0x83};
+    const BYTE teb[] = {0x55, 0x64, 0xa1, 0x18, 0, 0, 0};
+    BYTE unknown[] = {0x55, 0x89, 0xe5, 0x57, 0x90, 0, 0};
+    CHECK(WineEntrySize(frame) == 5 && WineEntrySize(teb) == 7, "Wine profile entry lengths");
+    CHECK(!WineEntrySize(unknown), "unknown prologue refused");
+    unknown[0] = 0xe9;
+    CHECK(!WineEntrySize(unknown), "existing redirect refused");
+    if (!InstallProfileHooks()) {
+        printf("FAIL: profile hooks\n");
+        return 1;
+    }
     for (auto& m : g_mods) m.hasReload = true;  // pretend every mod reloads
 
     ApplyHostBlob(hostBlob, 0x0100007F);
@@ -348,6 +354,12 @@ int main(int argc, char** argv) {
         snprintf(path, sizeof(path), "%s\\ConvictionSyncTest.ini", guestDir);
         UINT v = GetPrivateProfileIntA("Whistle", "Loudness", -7, path);
         CHECK((int)v == atoi(hostLoud.c_str()), "GetPrivateProfileIntA Loudness = %u", v);
+        char section[512];
+        GetPrivateProfileSectionA("Whistle", section, sizeof(section), path);
+        bool found = false;
+        for (const char* key = section; *key; key += strlen(key) + 1)
+            if (std::string(key) == "Loudness=" + hostLoud) found = true;
+        CHECK(found, "GetPrivateProfileSectionA reads the host overlay");
         DWORD n = GetPrivateProfileSectionNamesA(buf, sizeof(buf), path);
         CHECK(n > 0, "section names");
     }

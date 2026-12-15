@@ -150,10 +150,29 @@ static void SessionTests(const char* dir) {
     OnPacket(reinterpret_cast<const char*>(&hello), sizeof(hello), peer.ip);
     CHECK(g_peers.front().lastHello == priorHello && !g_peerChanged && g_coopReady,
           "a restarted peer in another lobby cannot invalidate our session");
+    NoteBlocked(reinterpret_cast<sockaddr*>(&to));
+    NoteBlocked(reinterpret_cast<sockaddr*>(&to));
+    CHECK(g_blockedSends == 2, "held-back gameplay datagrams are counted");
+    UpdateLock(false, true, true);
+    CHECK(g_matchSeen && !g_blockedSends, "a match that runs after a short hold is not a lost match");
+    strcpy_s(g_blockReason, "Test verdict.");
+    NoteBlocked(reinterpret_cast<sockaddr*>(&to));
+    strcpy_s(g_blockReason, "Later verdict.");
     nativeSession = 0;
     g_lastCheck = 0;
     GameThreadUpdate();
     CHECK(!InSession() && !g_frozen && !g_coopReady, "leaving clears the settings lock and readiness");
+    ReadFile((std::string(g_syncDir) + "\\Status.txt").c_str(), status);
+    CHECK(!g_blockedSends && g_lastBlock.rfind("Test verdict.", 0) == 0 &&
+              status.find("Blocked=0\r\nLastBlock=" + g_lastBlock + "\r\n") != std::string::npos,
+          "after the session the manager still sees why its gameplay traffic was held back");
+    g_lastCheck = 0;
+    nativeSession = 1;
+    GameThreadUpdate();
+    CHECK(g_lastBlock.empty(), "a new session forgets the last one's block");
+    nativeSession = 0;
+    g_lastCheck = 0;
+    GameThreadUpdate();
     OnPacket(reinterpret_cast<const char*>(&hello), sizeof(hello), peer.ip);
     CHECK(!g_peers.front().lastHello, "late sync packets after leaving do not revive the old session");
     g_sessionFlag = oldFlag;

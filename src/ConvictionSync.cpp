@@ -474,6 +474,12 @@ bool g_reloadFailed = false;
 volatile LONG g_coopReady = 0;
 volatile LONG g_peerChanged = 0;
 std::string g_compatibility = "Waiting for the other player's co-op sync.";
+// Gameplay datagrams the barrier held back in this session (socket threads count, the game thread
+// reports and resets). The reason is copied for them: g_compatibility belongs to the game thread.
+volatile LONG g_blockedSends = 0;
+SRWLOCK g_reasonLock = SRWLOCK_INIT;
+char g_blockReason[512] = "Waiting for the other player's co-op sync.";
+char g_heldReason[512] = "";  // g_blockReason when the session's first datagram was held back
 
 int KnownServer(const std::string& stem) {
     struct Known { const char* stem; bool server; };
@@ -868,6 +874,20 @@ bool AllowGameTrafficForSession(const sockaddr* to, int len, bool networked) {
 }
 bool AllowGameTraffic(const sockaddr* to, int len) { return AllowGameTrafficForSession(to, len, Networked()); }
 
+// The first held-back datagram of a session says why in the log: the game itself only reports a lost
+// connection (or that the other player aborted) once its peer has heard nothing for a while.
+void NoteBlocked(const sockaddr* to) {
+    if (InterlockedIncrement(&g_blockedSends) != 1) return;
+    char ip[32] = "?", reason[sizeof(g_blockReason)];
+    inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in*>(to)->sin_addr, ip, sizeof(ip));
+    AcquireSRWLockExclusive(&g_reasonLock);
+    strcpy_s(reason, g_blockReason);
+    strcpy_s(g_heldReason, g_blockReason);
+    ReleaseSRWLockExclusive(&g_reasonLock);
+    Log("CO-OP BLOCKED: the level started before both PCs confirmed the same setup, so gameplay traffic to %s "
+        "is held back and the game will report a lost connection. Reason: %s", ip, reason);
+}
+
 void NotePeer(const sockaddr* to, int len) {
     if (!to || len < (int)sizeof(sockaddr_in) || to->sa_family != AF_INET) return;
     const sockaddr_in* a = reinterpret_cast<const sockaddr_in*>(to);
@@ -899,7 +919,7 @@ void NotePeer(const sockaddr* to, int len) {
 
 int WSAAPI Hook_sendto(SOCKET s, const char* buf, int len, int flags, const sockaddr* to, int tolen) {
     NotePeer(to, tolen);
-    if (!AllowGameTraffic(to, tolen)) { WSASetLastError(WSAEWOULDBLOCK); return SOCKET_ERROR; }
+    if (!AllowGameTraffic(to, tolen)) { NoteBlocked(to); WSASetLastError(WSAEWOULDBLOCK); return SOCKET_ERROR; }
     return g_realSendTo(s, buf, len, flags, to, tolen);
 }
 
@@ -907,7 +927,12 @@ int WSAAPI Hook_WSASendTo(SOCKET s, LPWSABUF b, DWORD n, LPDWORD sent, DWORD fla
                           LPWSAOVERLAPPED ov, LPWSAOVERLAPPED_COMPLETION_ROUTINE cr) {
     NotePeer(to, tolen);
     // This operation was not queued: do not fabricate an overlapped completion.
-    if (!AllowGameTraffic(to, tolen)) { if (sent) *sent = 0; WSASetLastError(WSAEWOULDBLOCK); return SOCKET_ERROR; }
+    if (!AllowGameTraffic(to, tolen)) {
+        NoteBlocked(to);
+        if (sent) *sent = 0;
+        WSASetLastError(WSAEWOULDBLOCK);
+        return SOCKET_ERROR;
+    }
     return g_realWSASendTo(s, b, n, sent, flags, to, tolen, ov, cr);
 }
 
@@ -1738,7 +1763,29 @@ void LiveUpdate(DWORD now) {
 // scripts\.sync\Status.txt for SCC Mod Manager: whether settings apply live and which are locked.
 std::string g_lastStatus;
 
+// Game thread. Why the last session's gameplay traffic was held back (kept until the next session
+// starts, so the manager can still show it after the game dropped the match).
+std::string g_lastBlock;
+std::string g_publishedCompat, g_loggedCompat;
+
+// Game thread: hand a new verdict to the socket hooks, and log each one a session goes through.
+void PublishCompatibility(bool host, bool session) {
+    if (g_compatibility != g_publishedCompat) {
+        g_publishedCompat = g_compatibility;
+        AcquireSRWLockExclusive(&g_reasonLock);
+        strncpy_s(g_blockReason, g_compatibility.c_str(), _TRUNCATE);
+        ReleaseSRWLockExclusive(&g_reasonLock);
+    }
+    if (!session) {
+        g_loggedCompat.clear();
+    } else if (g_compatibility != g_loggedCompat) {
+        g_loggedCompat = g_compatibility;
+        Log("Co-op check (%s): %s", host ? "host" : "guest", g_compatibility.c_str());
+    }
+}
+
 void WriteStatus(bool host, bool match, bool session) {
+    PublishCompatibility(host, session);
     bool peerRestart = false;
     AcquireSRWLockShared(&g_peerLock);
     for (auto& p : g_peers) peerRestart |= host && !p.self && !p.host && p.restart;
@@ -1765,6 +1812,8 @@ void WriteStatus(bool host, bool match, bool session) {
     text += "RestoreRestart=" + restore + "\r\n";
     text += "CompatReady=" + std::to_string(InterlockedCompareExchange(&g_coopReady, 0, 0)) +
             "\r\nCompatibility=" + g_compatibility + "\r\n";
+    text += std::string("Blocked=") + (InterlockedCompareExchange(&g_blockedSends, 0, 0) ? "1" : "0") +
+            "\r\nLastBlock=" + g_lastBlock + "\r\n";
     if (text == g_lastStatus) return;
     if (WriteFileAtomic(std::string(g_syncDir) + "\\Status.txt", text)) g_lastStatus = text;
 }
@@ -1794,6 +1843,8 @@ void UpdateLock(bool host, bool session, bool match) {
         g_frozen = true;
         g_matchSeen = false;
         g_agreedDigest = 0;
+        g_lastBlock.clear();
+        InterlockedExchange(&g_blockedSends, 0);
         for (auto& m : g_mods) {
             ComposePins(m);
             BuildOverlay(m);
@@ -1805,9 +1856,20 @@ void UpdateLock(bool host, bool session, bool match) {
     if (g_frozen && match && !g_matchSeen) {
         g_matchSeen = true;
         Log("Match started: synced settings fixed until the session ends");
+        // The game waited long enough for the confirmation: the hold didn't cost the match.
+        if (LONG held = InterlockedExchange(&g_blockedSends, 0))
+            Log("(%ld gameplay datagrams were held back until both PCs confirmed)", held);
         WarnRestart(host, true);
     }
     if (g_frozen && !session) {
+        if (LONG held = InterlockedExchange(&g_blockedSends, 0)) {
+            AcquireSRWLockShared(&g_reasonLock);
+            g_lastBlock = g_heldReason;
+            ReleaseSRWLockShared(&g_reasonLock);
+            if (InterlockedCompareExchange(&g_coopReady, 0, 0))
+                g_lastBlock += " (Confirmed later, too late for that match.)";
+            Log("Co-op session ended with %ld gameplay datagrams held back. Reason: %s", held, g_lastBlock.c_str());
+        }
         g_frozen = false;
         g_matchSeen = false;
         g_freezePins.clear();
